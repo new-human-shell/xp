@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Expose inactive whole disks to the graphical partition editor."""
+import contextlib
 import json
 import os
 from pathlib import Path
+import pwd
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 
 
 def mounted_devices():
@@ -63,6 +68,96 @@ def serial(device):
     return (Path("/sys/dev/block") / device / "diskseq").read_text().strip()
 
 
+def executable(name, paths):
+    for path in paths:
+        if os.access(path, os.X_OK) and Path(path).is_file():
+            return str(path)
+    sys.exit(f"xp: install {name} to use the Calamares partition editor")
+
+
+def system_bus(command):
+    # KPMCore executes partition commands in its D-Bus helper. Its helper
+    # must share our namespace, so it sees the same masked device nodes.
+    polkit = executable("Polkit", [
+        "/usr/lib/polkit-1/polkitd", "/usr/libexec/polkitd",
+        "/run/current-system/sw/lib/polkit-1/polkitd",
+    ])
+    system_lib = Path("/usr/lib")
+    helpers = [Path("/usr/libexec/kpmcore_externalcommand")]
+    helpers.extend(system_lib.glob("*/libexec/kpmcore_externalcommand"))
+    if command[0].startswith("/nix/store/"):
+        home = Path(command[0]).parent.parent
+        closure = subprocess.check_output(["nix", "path-info", "-r", str(home)], text=True)
+        helpers.extend(Path(path) / "libexec/kpmcore_externalcommand"
+                       for path in closure.splitlines() if "-kpmcore-" in path)
+    helper = executable("KPMCore", helpers)
+
+    with tempfile.TemporaryDirectory(prefix="xp-dbus-") as work, contextlib.ExitStack() as cleanup:
+        directory = Path(work)
+        # Polkit may run as a dedicated service user. Root and that account
+        # can reach the private socket; D-Bus refuses the other peers.
+        directory.chmod(0o711)
+        users = ["root"]
+        for user in ["polkitd", "polkituser"]:
+            try:
+                pwd.getpwnam(user)
+                users.append(user)
+            except KeyError:
+                continue
+        allowed = "".join(f'<allow user="{user}"/>' for user in users)
+        address = f"unix:path={directory / 'bus'}"
+        config = directory / "dbus.conf"
+        config.write_text(
+            '<busconfig><type>system</type><auth>EXTERNAL</auth>'
+            f'<listen>{address}</listen><policy context="default">'
+            '<deny user="*"/>' + allowed +
+            '<allow own="*"/><allow send_destination="*"/>'
+            '<allow receive_sender="*"/></policy></busconfig>'
+        )
+        env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=address)
+
+        def daemon(args):
+            process = subprocess.Popen(args, env=env)
+            def stop():
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+            cleanup.callback(stop)
+            return process
+
+        bus = daemon(["dbus-daemon", "--nofork", f"--config-file={config}"])
+        for _ in range(100):
+            if (directory / "bus").exists():
+                break
+            if bus.poll() is not None:
+                sys.exit("xp: the private D-Bus server stopped")
+            time.sleep(0.05)
+        authority = daemon([polkit, "--no-debug"])
+        partitioner = daemon([helper])
+        for service, process in [
+            ("org.freedesktop.PolicyKit1", authority),
+            ("org.kde.kpmcore.helperinterface", partitioner),
+        ]:
+            for _ in range(100):
+                result = subprocess.run([
+                    "dbus-send", "--system", "--print-reply", "--dest=org.freedesktop.DBus",
+                    "/org/freedesktop/DBus", "org.freedesktop.DBus.NameHasOwner",
+                    f"string:{service}",
+                ], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                if "boolean true" in result.stdout:
+                    break
+                if process.poll() is not None:
+                    sys.exit(f"xp: private service {service} stopped")
+                time.sleep(0.05)
+            else:
+                sys.exit(f"xp: private service {service} did not start")
+        return subprocess.run(command, env=env).returncode
+
+
 def prepare(command):
     active = mounted_devices()
     tree = device_tree()
@@ -84,7 +179,7 @@ def prepare(command):
     os.environ["XP_CALAMARES_DEVICES"] = json.dumps(
         {disk["maj:min"]: serial(disk["maj:min"]) for disk in available}
     )
-    os.execv(command[0], command)
+    return system_bus(command)
 
 
 def verify():
@@ -102,6 +197,10 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--verify"]:
         verify()
     elif len(sys.argv) >= 2:
-        prepare(sys.argv[1:])
+        def stop(signum, _frame):
+            raise SystemExit(128 + signum)
+        for signum in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(signum, stop)
+        sys.exit(prepare(sys.argv[1:]))
     else:
         sys.exit("usage: xp-calamares-scope CALAMARES [OPTIONS]")
