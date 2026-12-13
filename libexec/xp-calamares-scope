@@ -144,7 +144,8 @@ def system_bus(command):
         ]:
             for _ in range(100):
                 result = subprocess.run([
-                    "dbus-send", "--system", "--print-reply", "--dest=org.freedesktop.DBus",
+                    "dbus-send", "--system", "--print-reply", "--reply-timeout=1000",
+                    "--dest=org.freedesktop.DBus",
                     "/org/freedesktop/DBus", "org.freedesktop.DBus.NameHasOwner",
                     f"string:{service}",
                 ], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -193,14 +194,28 @@ def verify():
         sys.exit("An installable disk became active. Close the installer and reopen it.")
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ["--verify"]:
+def main():
+    args = sys.argv[1:]
+    if args == ["--verify"]:
         verify()
-    elif len(sys.argv) >= 2:
-        def stop(signum, _frame):
-            raise SystemExit(128 + signum)
-        for signum in (signal.SIGHUP, signal.SIGTERM):
-            signal.signal(signum, stop)
-        sys.exit(prepare(sys.argv[1:]))
-    else:
+        return 0
+    if not args:
         sys.exit("usage: xp-calamares-scope CALAMARES [OPTIONS]")
+    namespace = os.readlink("/proc/self/ns/mnt")
+    if args[0] != "--private-mounts":
+        os.execvp("unshare", ["unshare", "--mount", "--propagation", "private",
+                              sys.executable, str(Path(__file__).resolve()),
+                              "--private-mounts", namespace, *args])
+    if len(args) < 3 or namespace in {args[1], os.readlink("/proc/1/ns/mnt")}:
+        sys.exit("xp: Calamares requires a separate private mount namespace")
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(signum, stop)
+    return prepare(args[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

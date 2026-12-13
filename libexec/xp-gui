@@ -61,4 +61,4 @@ cd "$here/gui"
 export XDG_CONFIG_DIRS="$here/gui${XDG_CONFIG_DIRS:+:$XDG_CONFIG_DIRS}"
 export XDG_DATA_DIRS="$here/gui${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
 export XP_CALAMARES_SCOPE="$here/libexec/xp-calamares-scope"
-exec unshare --mount --propagation private "$XP_CALAMARES_SCOPE" "$calamares" --xdg-config
+exec "$XP_CALAMARES_SCOPE" "$calamares" --xdg-config
