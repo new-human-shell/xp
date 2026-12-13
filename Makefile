@@ -1,4 +1,6 @@
-IX ?= $(abspath ../ix)
+IX ?= $(if $(wildcard ../ix/logos),$(abspath ../ix),$(CURDIR)/build/ix)
+IX_URL ?= https://github.com/new-human-shell/ix.git
+IX_BRANCH ?= xp
 XP_SOURCE ?= $(IX)/mnt
 ISO ?= $(CURDIR)/build/xp.iso
 IMAGE ?= xp-media-builder
@@ -13,6 +15,7 @@ help:
 	    'make prepare  Stage all twelve ix packages using IX=../ix'
 
 prepare:
+	@test -d "$(IX)" || git clone --depth 1 --branch "$(IX_BRANCH)" "$(IX_URL)" "$(IX)"
 	$(MAKE) -C "$(IX)" conveniences
 
 gui tui: prepare

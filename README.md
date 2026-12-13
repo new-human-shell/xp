@@ -11,11 +11,12 @@ ships on a Debian live environment. The installed packages come from ix's
 
 ## Build and boot the media
 
-Put an ix checkout with the `sys/xp` port and dm-crypt kernel support next
-to this repo. Build with GNU Make and Docker on x86-64 Linux.
+Build with GNU Make and Docker on x86-64 Linux. The Makefile uses `../ix`
+when it exists, or fetches the ix `xp` branch into `build/ix`. You can pass
+`IX=` to use another checkout with the `sys/xp` port and dm-crypt enabled.
 
 ```sh
-make iso IX=../ix
+make iso
 ```
 
 Boot `build/xp.iso` on an x86-64 machine with UEFI and Secure Boot disabled.

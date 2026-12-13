@@ -6,7 +6,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     cryptsetup e2fsprogs btrfs-progs dosfstools fdisk gdisk parted \
     efibootmgr sudo kbd iproute2 ca-certificates tar && \
     apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
-RUN apt-get update && apt-get install -y --no-install-recommends python3 cpio binutils && \
+RUN apt-get update && apt-get install -y --no-install-recommends python3 cpio binutils polkitd pkexec && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 FROM debian:trixie-slim AS media
