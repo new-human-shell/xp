@@ -73,8 +73,8 @@ class Partition:
         fs = probe(path)
         if fs.get("PART_ENTRY_SCHEME", "").lower() != "gpt":
             raise InstallError(f"{path} must be on a GPT disk")
-        partuuid = require_guid(tags.get("PARTUUID", ""), f"PARTUUID for {path}")
-        if fs.get("PART_ENTRY_UUID", "").lower() != partuuid:
+        partuuid = require_guid(fs.get("PART_ENTRY_UUID", ""), f"PARTUUID for {path}")
+        if tags.get("PARTUUID", partuuid).lower() != partuuid:
             raise InstallError(f"Linux and blkid disagree about {path}'s partition UUID")
         diskseq = (sys.parent / "diskseq").read_text().strip()
         return cls(path, sys, rdev, partuuid, diskseq,
@@ -88,6 +88,21 @@ class Partition:
     def require_writable(self):
         if (self.sys / "ro").read_text().strip() != "0":
             raise InstallError(f"{self.path} is read-only")
+
+
+def require_unique_partuuid(partition):
+    for entry in Path("/sys/class/block").iterdir():
+        if not (entry / "partition").is_file() or entry.samefile(partition.sys):
+            continue
+        tags = properties((entry / "uevent").read_text())
+        partuuid = tags.get("PARTUUID", "")
+        if not partuuid:
+            # Older Linux kernels leave GPT UUID discovery to userspace.
+            device = Path("/dev") / entry.name
+            if device.is_block_device():
+                partuuid = probe(device).get("PART_ENTRY_UUID", "")
+        if partuuid.lower() == partition.partuuid:
+            raise InstallError(f"{partition.path}'s PARTUUID appears on multiple partitions")
 
 
 @dataclass(frozen=True)

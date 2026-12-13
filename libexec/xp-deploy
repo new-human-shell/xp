@@ -10,8 +10,8 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 from xp_storage import (
     ESP_TYPE, FILESYSTEMS, InstallError, Partition, block, check_boot_directory,
-    check_btrfs_device, check_empty, check_source, crypt_image, mounts, probe, require_guid, run,
-    whole_mount,
+    check_btrfs_device, check_empty, check_source, crypt_image, mounts, probe,
+    require_guid, require_unique_partuuid, run, whole_mount,
 )
 
 
@@ -36,11 +36,7 @@ def install_options(root_mount, root_device, filesystem, uuid, luks_uuid):
             raise InstallError("The root mapper does not match the selected LUKS UUID")
         return f"xp.luks={luks_uuid} root=/dev/mapper/ix-root {options}", subvolume
     part = Partition.read(root_device)
-    for entry in Path("/sys/class/block").glob("*/uevent"):
-        if entry.samefile(part.sys / "uevent"):
-            continue
-        if f"PARTUUID={part.partuuid}" in entry.read_text().splitlines():
-            raise InstallError("The root PARTUUID appears on multiple partitions")
+    require_unique_partuuid(part)
     return f"root=PARTUUID={part.partuuid} {options}", subvolume
 
 

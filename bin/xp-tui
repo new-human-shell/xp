@@ -15,7 +15,8 @@ sys.dont_write_bytecode = True
 from xp_storage import (  # noqa: E402
     ESP_TYPE, FILESYSTEMS, InstallError, Partition, block, block_mounts,
     check_boot_directory, check_btrfs_device, check_empty, check_source, crypt_image, mount_flags, mounts,
-    printable, probe, require_guid, require_inactive, run, whole_mount,
+    printable, probe, require_guid, require_inactive, require_unique_partuuid, run,
+    whole_mount,
 )
 
 MODES = {
@@ -213,6 +214,8 @@ def install(args):
     source = check_source(args.source)
     root = Partition.read(args.root)
     esp = Partition.read(args.esp)
+    require_unique_partuuid(root)
+    require_unique_partuuid(esp)
     if root.rdev == esp.rdev or root.gpt_type == ESP_TYPE or esp.gpt_type != ESP_TYPE:
         raise InstallError("Choose separate Linux root and GPT EFI System partitions")
     root_kind = probe(root.path).get("TYPE")
