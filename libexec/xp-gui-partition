@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Graphical installation onto existing GPT partitions."""
+import contextlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from xp_storage import ESP_TYPE, InstallError, Partition, printable, probe
+
+
+PREFIX = Path(__file__).resolve().parents[1]
+TITLE = "xp · Install ix"
+PLAIN_MODES = {
+    "keep": "Use the existing empty filesystem",
+    "ext4": "Erase the partition and format as ext4",
+    "btrfs": "Erase the partition and format as Btrfs",
+}
+LUKS_MODES = {
+    "luks-keep": "Keep the existing empty root filesystem",
+    "luks-ext4": "Erase the unlocked filesystem and create ext4",
+    "luks-btrfs": "Erase the unlocked filesystem and create Btrfs",
+}
+
+
+class Cancelled(Exception):
+    pass
+
+
+def dialog(*args, raw=False):
+    result = subprocess.run(["zenity", "--title", TITLE, *args],
+                            stdout=subprocess.PIPE, check=False)
+    if result.returncode == 1:
+        raise Cancelled()
+    if result.returncode:
+        raise InstallError("The graphical prompt failed")
+    answer = result.stdout.removesuffix(b"\n")
+    return answer if raw else os.fsdecode(answer)
+
+
+def partition_rows(select):
+    for entry in sorted(Path("/sys/class/block").glob("*")):
+        path = Path("/dev") / entry.name
+        if not (entry / "partition").exists() or not path.is_block_device():
+            continue
+        info = probe(path)
+        kind = info.get("TYPE", "")
+        if select(info):
+            try:
+                partition = Partition.read(path)
+            except InstallError:
+                continue
+            label = printable(info.get("LABEL", info.get("PART_ENTRY_NAME", "")))
+            yield str(partition.path), kind or "unformatted", label
+
+
+def choose_partition(text, select):
+    rows = list(partition_rows(select))
+    if not rows:
+        raise InstallError("No eligible partitions were found")
+    return dialog("--list", "--width=680", "--height=340", "--text", text,
+                  "--column=Device", "--column=Filesystem", "--column=Label",
+                  *(field for row in rows for field in row))
+
+
+def show_result(result):
+    if result.returncode:
+        raise InstallError((result.stderr or result.stdout).strip() or "Installation failed")
+
+
+def install(source, only_luks):
+    root = choose_partition(
+        "Choose the root partition for ix.",
+        lambda info: info.get("TYPE") == "crypto_LUKS" if only_luks
+        else info.get("PART_ENTRY_TYPE", "").lower() != ESP_TYPE,
+    )
+    encrypted = probe(root).get("TYPE") == "crypto_LUKS"
+    modes = LUKS_MODES if encrypted else PLAIN_MODES
+    esp = choose_partition("Choose the EFI System Partition to hold Limine.",
+                           lambda info: info.get("PART_ENTRY_TYPE", "").lower() == ESP_TYPE)
+    mode = dialog("--list", "--width=560", "--height=280",
+                  "--text", "Choose how to prepare the root filesystem.",
+                  "--column=Mode", "--hide-column=1", "--print-column=1",
+                  "--column=Action", *(field for pair in modes.items() for field in pair))
+    if mode not in modes:
+        raise Cancelled()
+
+    command = [str(PREFIX / "bin/xp-tui"), "--source", source,
+               "--root", root, "--esp", esp, "--mode", mode]
+    format_esp = probe(esp).get("TYPE") != "vfat"
+    if format_esp:
+        dialog("--question", "--no-markup", "--text",
+               f"{esp} needs FAT32. Format this EFI System Partition?")
+        command.append("--format-esp")
+    plan = subprocess.run([*command, "--plan"], capture_output=True, text=True, check=False)
+    show_result(plan)
+    root_text = root if mode.endswith("keep") else f"ERASE {root}"
+    if dialog("--entry", "--no-markup", "--text",
+              f"{plan.stdout.strip()}\n\nType {root_text} to confirm.") != root_text:
+        raise Cancelled()
+    confirmation = f"{root_text}\n"
+    if format_esp:
+        esp_text = f"ERASE {esp}"
+        if dialog("--entry", "--no-markup", "--text",
+                  f"Type {esp_text} to format the EFI System Partition.") != esp_text:
+            raise Cancelled()
+        confirmation += f"{esp_text}\n"
+
+    with contextlib.ExitStack() as cleanup:
+        open_descriptors = ()
+        if encrypted:
+            password = dialog("--password", raw=True)
+            if not password:
+                raise Cancelled()
+            key = cleanup.enter_context(os.fdopen(os.memfd_create("xp-passphrase"), "w+b"))
+            key.write(password)
+            del password
+            key.seek(0)
+            open_descriptors = (key.fileno(),)
+            command += ["--password-fd", str(key.fileno())]
+        with subprocess.Popen(
+            ["zenity", "--title", TITLE, "--progress", "--pulsate", "--no-cancel",
+             "--auto-close", "--text", "Installing ix…"],
+            stdin=subprocess.PIPE,
+        ) as progress:
+            result = subprocess.run(command, input=confirmation, capture_output=True,
+                                    text=True, pass_fds=open_descriptors, check=False)
+            with contextlib.suppress(BrokenPipeError):
+                progress.communicate(b"100\n")
+    show_result(result)
+    dialog("--info", "--no-markup", "--text",
+           "ix is installed. Boot EFI/ix/ix.efi from the selected EFI System Partition.")
+
+
+if __name__ == "__main__":
+    if not shutil.which("zenity"):
+        sys.exit("xp: install Zenity to use guided partition setup")
+    try:
+        install(sys.argv[1], sys.argv[2:] == ["--existing-luks"])
+    except Cancelled:
+        pass
+    except (InstallError, OSError, subprocess.CalledProcessError) as error:
+        with contextlib.suppress(Cancelled):
+            dialog("--error", "--no-markup", "--text", str(error))
+        sys.exit(1)

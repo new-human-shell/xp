@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from xp_storage import (
+    ESP_TYPE, FILESYSTEMS, InstallError, Partition, block, check_boot_directory,
+    check_btrfs_device, check_empty, check_source, crypt_image, mounts, probe, require_guid, run,
+    whole_mount,
+)
+
+
+def install_options(root_mount, root_device, filesystem, uuid, luks_uuid):
+    subvolume = ""
+    if filesystem == "btrfs":
+        if root_mount.fsroot == "/":
+            subvolume = "subvolid=5"
+        elif all(char.isascii() and (char.isalnum() or char in "/_.@+-")
+                 for char in root_mount.fsroot):
+            subvolume = "subvol=" + root_mount.fsroot
+        else:
+            raise InstallError("The Btrfs subvolume name contains unsupported characters")
+    options = f"rootfstype={filesystem} rootwait rw init=/init"
+    if subvolume:
+        options += " rootflags=" + subvolume
+    if luks_uuid:
+        _, mapping, _ = block(root_device)
+        backing = list((mapping / "slaves").iterdir())
+        tags = probe(Path("/dev") / backing[0].name) if len(backing) == 1 else {}
+        if tags.get("TYPE") != "crypto_LUKS" or tags.get("UUID", "").lower() != luks_uuid:
+            raise InstallError("The root mapper does not match the selected LUKS UUID")
+        return f"xp.luks={luks_uuid} root=/dev/mapper/ix-root {options}", subvolume
+    part = Partition.read(root_device)
+    for entry in Path("/sys/class/block").glob("*/uevent"):
+        if entry.samefile(part.sys / "uevent"):
+            continue
+        if f"PARTUUID={part.partuuid}" in entry.read_text().splitlines():
+            raise InstallError("The root PARTUUID appears on multiple partitions")
+    return f"root=PARTUUID={part.partuuid} {options}", subvolume
+
+
+def copy_payload(source, staging):
+    names = ("bin", "etc", "include", "lib", "nix", "src", "usr", "init",
+             "boot/linux", "boot/cmdline")
+    archive = subprocess.Popen(
+        ["tar", "-C", source, "--owner=0", "--group=0", "--one-file-system",
+         "--exclude=src/ix/mnt", "--exclude=src/ix/src/*/*/src", "-cf", "-", *names],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        subprocess.run(["tar", "--numeric-owner", "-xpf", "-", "-C", staging],
+                       stdin=archive.stdout, check=True)
+    finally:
+        archive.stdout.close()
+        status = archive.wait()
+    if status:
+        raise InstallError("Could not read the complete ix source")
+    for name, mode in (("dev", 0o755), ("proc", 0o755), ("sys", 0o755),
+                       ("root", 0o700), ("tmp", 0o1777)):
+        directory = staging / name
+        directory.mkdir()
+        directory.chmod(mode)
+
+
+def write_tables(staging, filesystem, uuid, esp_uuid, luks_uuid, subvolume):
+    root_options = "defaults" + ("," + subvolume if subvolume else "")
+    esp_entry = f"UUID={esp_uuid} /boot/efi vfat noauto,umask=0077 0 0\n"
+    fstab = staging / "etc/fstab"
+    crypttab = staging / "etc/crypttab"
+    fstab.unlink(missing_ok=True)
+    crypttab.unlink(missing_ok=True)
+    fstab.write_text(f"UUID={uuid} / {filesystem} {root_options} 0 0\n" + esp_entry)
+    if luks_uuid:
+        crypttab.write_text(f"ix-root UUID={luks_uuid} none luks\n")
+
+
+def write_boot(source, boot, cmdline, initrd):
+    shutil.copyfile(source / "lib/ix/BOOTX64.EFI", boot / "ix.efi")
+    shutil.copyfile(source / "boot/linux", boot / "linux")
+    module = ""
+    if initrd:
+        shutil.copyfile(initrd, boot / "initrd")
+        module = "  module_path: boot():/EFI/ix/initrd\n"
+    config = "serial: yes\ntimeout: 5\n"
+    for label, tty in (("ix", "tty0"), ("ix (serial)", "ttyS0")):
+        config += f"/{label}\n  protocol: linux\n  path: boot():/EFI/ix/linux\n"
+        config += module + f"  cmdline: {cmdline} console={tty} quiet mac80211_hwsim.radios=0\n"
+    (boot / "limine.conf").write_text(config)
+
+
+def move_new(source, destination):
+    run("mv", "-nT", "--", str(source), str(destination))
+    if os.path.lexists(source):
+        raise InstallError(f"Destination appeared during installation: {destination}")
+
+
+def deploy(root, esp, source, filesystem, uuid, luks_uuid=""):
+    if os.geteuid():
+        raise InstallError("Run the installer as root")
+    root = Path(root).resolve(strict=True)
+    esp = Path(esp).resolve(strict=True)
+    source = check_source(source)
+    if root == Path("/") or root == esp or source.is_relative_to(root) or source.is_relative_to(esp):
+        raise InstallError("The source and the two destination filesystems must be separate")
+    if filesystem not in FILESYSTEMS:
+        raise InstallError("Choose ext4 or Btrfs for the ix root")
+    uuid = require_guid(uuid, "root filesystem UUID")
+    if luks_uuid:
+        luks_uuid = require_guid(luks_uuid, "LUKS UUID")
+    root_mount = whole_mount(root)
+    esp_mount = whole_mount(esp)
+    if root_mount.fstype != filesystem or esp_mount.fstype != "vfat" or esp_mount.fsroot != "/":
+        raise InstallError("The mounted root or ESP has an unexpected filesystem")
+    if filesystem != "btrfs" and root_mount.fsroot != "/":
+        raise InstallError("The ext4 root must be the whole filesystem mount")
+    for mount in mounts():
+        if mount.path != root and mount.path != esp and mount.path.is_relative_to(root):
+            raise InstallError(f"Unexpected mount under the installation root: {mount.path}")
+        if mount.path != esp and mount.path.is_relative_to(esp):
+            raise InstallError(f"Unexpected mount under the ESP: {mount.path}")
+    root_device, _, root_id = block(root_mount.source)
+    esp_partition = Partition.read(esp_mount.source)
+    if root_id == esp_partition.rdev or esp_partition.gpt_type != ESP_TYPE:
+        raise InstallError("Select a separate GPT EFI System Partition")
+    if probe(root_device).get("UUID", "").lower() != uuid:
+        raise InstallError("The mounted root does not match the selected filesystem UUID")
+    if filesystem == "btrfs":
+        check_btrfs_device(root_device, uuid)
+    esp_uuid = probe(esp_partition.path).get("UUID", "")
+    if not re.fullmatch(r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}", esp_uuid):
+        raise InstallError("The EFI System Partition does not have a filesystem UUID")
+    cmdline, subvolume = install_options(root_mount, root_device, filesystem, uuid, luks_uuid)
+    nested_esp = esp if esp.is_relative_to(root) else None
+    check_empty(root, nested_esp)
+    check_boot_directory(esp)
+
+    empty_esp = not any(esp.iterdir())
+    efi = esp / "EFI"
+    efi.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".xp.", dir=root) as path:
+        staging = Path(path)
+        with tempfile.TemporaryDirectory(prefix=".xp.", dir=efi) as boot_path:
+            boot = Path(boot_path)
+            initrd = crypt_image(source, staging) if luks_uuid else None
+            copy_payload(source, staging)
+            write_tables(staging, filesystem, uuid, esp_uuid, luks_uuid, subvolume)
+            write_boot(staging, boot, cmdline, initrd)
+            if initrd == staging / "crypt-initrd":
+                initrd.unlink()
+            # Recheck mounts and collisions immediately before publishing.
+            if whole_mount(root) != root_mount or whole_mount(esp) != esp_mount:
+                raise InstallError("A destination mount changed during installation")
+            check_boot_directory(esp)
+            target_boot = efi / "ix"
+            target_boot.mkdir()
+            try:
+                for path in staging.iterdir():
+                    if path.name != "boot":
+                        move_new(path, root / path.name)
+                (root / "boot").mkdir(exist_ok=True)
+                if nested_esp is None:
+                    (root / "boot/efi").mkdir()
+                for path in (staging / "boot").iterdir():
+                    move_new(path, root / "boot" / path.name)
+                os.sync()
+                for name in ("linux", "initrd", "limine.conf", "ix.efi"):
+                    if (boot / name).exists():
+                        move_new(boot / name, target_boot / name)
+                if empty_esp:
+                    with tempfile.TemporaryDirectory(prefix=".xp-fallback.", dir=efi) as path:
+                        fallback = Path(path)
+                        shutil.copyfile(target_boot / "ix.efi", fallback / "BOOTX64.EFI")
+                        shutil.copyfile(target_boot / "limine.conf", fallback / "limine.conf")
+                        move_new(fallback, efi / "BOOT")
+                os.sync()
+            except Exception:
+                print("xp: Install stopped after publishing started. Inspect both destinations.",
+                      file=sys.stderr)
+                raise
+    print(r"ix installed. Boot \EFI\ix\ix.efi from the selected EFI System Partition.")
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--check-source"] and len(args) in {2, 3}:
+        check_source(args[1], args[2:] == ["--encrypted"])
+        return
+    if len(args) not in {5, 6}:
+        raise InstallError("usage: xp-deploy ROOT_MOUNT ESP_MOUNT SOURCE ROOT_FSTYPE ROOT_FS_UUID [LUKS_UUID]")
+    deploy(*args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (InstallError, OSError, subprocess.CalledProcessError, ValueError) as error:
+        print(f"xp: {error}", file=sys.stderr)
+        sys.exit(1)

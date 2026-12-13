@@ -1,0 +1,17 @@
+[Unit]
+Description=xp live installer on %I
+After=systemd-user-sessions.service dbus.service systemd-udev-trigger.service
+Wants=dbus.service
+Conflicts=getty@%i.service serial-getty@%i.service
+
+[Service]
+Type=simple
+Environment=XP_SOURCE=/opt/ix
+Environment=TERM=linux
+ExecStart=/usr/local/libexec/xp-live-console
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/%I
+TTYReset=yes
+TTYVHangup=yes

@@ -1,0 +1,63 @@
+#!/bin/sh
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$(realpath "$0")")/.." && pwd)
+usage() {
+    printf '%s\n' 'Usage: xp-gui [--choose|--guided|--existing-luks] [IX_ROOT]' \
+        'Start the graphical installer using a staged ix build.'
+}
+mode=
+case ${1:-} in
+    -h|--help) usage; exit ;;
+    --choose|--guided|--existing-luks) mode=$1; shift ;;
+    --*) usage >&2; exit 2 ;;
+esac
+if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
+
+source=$(realpath -e -- "${1:-${XP_SOURCE:-/opt/xp/ix}}")
+deploy=$here/libexec/xp-deploy
+if [ "$mode" = --choose ]; then
+    choice=$(zenity --list --title 'xp · Install ix' --width=510 --height=260 \
+        --text 'Choose how to set up storage for ix.' \
+        --column=Mode --hide-column=1 --print-column=1 --column=Installer \
+        calamares 'Partition and install with Calamares' \
+        guided 'Install on selected partitions, including existing LUKS') || exit 0
+    case $choice in
+        calamares) mode= ;;
+        guided) mode=--guided ;;
+        *) exit 0 ;;
+    esac
+fi
+calamares=${XP_CALAMARES:-$(command -v calamares || :)}
+zenity=$(command -v zenity || :)
+if [ -z "$mode" ]; then
+    if [ -z "$calamares" ] && command -v nix >/dev/null 2>&1 && [ "$(id -u)" != 0 ]; then
+        calamares=$(nix build --no-link --print-out-paths nixpkgs#calamares)/bin/calamares
+    fi
+    if [ ! -x "$calamares" ]; then
+        printf '%s\n' 'xp: install Calamares or set XP_CALAMARES to its executable path.' >&2
+        exit 1
+    fi
+fi
+
+if [ "$(id -u)" != 0 ]; then
+    exec sudo -- env DISPLAY="${DISPLAY-}" XAUTHORITY="${XAUTHORITY:-${HOME}/.Xauthority}" \
+        XP_CALAMARES="$calamares" XP_ZENITY="$zenity" \
+        "$here/libexec/xp-gui" ${mode:+"$mode"} "$source"
+fi
+
+"$deploy" --check-source "$source"
+if [ ! -d /sys/firmware/efi ]; then
+    printf '%s\n' 'xp: boot the installer in UEFI mode.' >&2
+    exit 1
+fi
+if [ -n "$mode" ]; then
+    if [ -n "${XP_ZENITY:-}" ]; then export PATH="$(dirname -- "$XP_ZENITY"):$PATH"; fi
+    exec "$here/libexec/xp-gui-partition" "$source" "$mode"
+fi
+export XP_SOURCE="$source" XP_DEPLOY="$deploy"
+cd "$here/gui"
+export XDG_CONFIG_DIRS="$here/gui${XDG_CONFIG_DIRS:+:$XDG_CONFIG_DIRS}"
+export XDG_DATA_DIRS="$here/gui${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+export XP_CALAMARES_SCOPE="$here/libexec/xp-calamares-scope"
+exec unshare --mount --propagation private "$XP_CALAMARES_SCOPE" "$calamares" --xdg-config

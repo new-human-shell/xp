@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+export QTWEBENGINE_DISABLE_SANDBOX=1
+openbox &
+window_manager=$!
+trap 'kill "$window_manager" 2>/dev/null || :' EXIT
+if ! /opt/xp/bin/xp gui "$XP_SOURCE"; then
+    xterm -T 'xp text installer' -e /opt/xp/bin/xp tui "$XP_SOURCE"
+fi
+wait "$window_manager"

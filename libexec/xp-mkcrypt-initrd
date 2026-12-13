@@ -1,0 +1,62 @@
+#!/bin/sh
+# Bundle ix's static Box and the installer host's cryptsetup in a newc archive.
+set -eu
+
+die() { printf 'xp-mkcrypt-initrd: %s\n' "$*" >&2; exit 1; }
+[ "$#" -eq 2 ] || die 'usage: xp-mkcrypt-initrd IX_ROOT OUTPUT'
+source=$1
+output=$2
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+[ -x "$source/bin/box" ] || die 'the source needs ix /bin/box'
+cryptsetup=$(command -v "${CRYPTSETUP:-cryptsetup}") || die 'cryptsetup is required'
+for command in cpio gzip readelf; do
+    command -v "$command" >/dev/null || die "$command is required"
+done
+
+umask 022
+work=$(mktemp -d)
+output_tmp=
+cleanup() {
+    rm -rf -- "$work"
+    [ -z "$output_tmp" ] || rm -f -- "$output_tmp"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+root=$work/root
+mkdir -p "$root/bin" "$root/lib" "$root/dev" "$root/proc" "$root/sys" \
+    "$root/run/cryptsetup" "$root/newroot"
+cp "$source/bin/box" "$root/bin/box"
+cp "$here/xp-crypt-init" "$root/init"
+cp -L "$cryptsetup" "$root/bin/cryptsetup"
+chmod 0755 "$root/init" "$root/bin/box" "$root/bin/cryptsetup"
+
+for applet in sh cat grep ln mkdir mount reboot setsid sleep switch_root umount; do
+    ln -s box "$root/bin/$applet"
+done
+
+# Run the copied ELF interpreter explicitly so distro-specific absolute loader
+# paths (including host package stores) do not leak into the installed layout.
+readelf -lW "$cryptsetup" > "$work/elf" || die 'cryptsetup must be an ELF executable'
+loader=$(sed -n 's/^.*Requesting program interpreter: \(.*\)]/\1/p' "$work/elf")
+if [ -n "$loader" ]; then
+    [ -r "$loader" ] || die "missing ELF interpreter $loader"
+    cp -L "$loader" "$root/lib/loader"
+    chmod 0755 "$root/lib/loader"
+    LC_ALL=C ldd "$cryptsetup" > "$work/ldd" || die 'cannot find cryptsetup libraries'
+    awk '
+        $2 == "=>" && $3 == "not" { missing=1 }
+        $2 == "=>" && $3 ~ /^\// && $1 !~ /\// { print $1, $3 }
+        END { exit missing }
+    ' "$work/ldd" > "$work/libs" || die 'a cryptsetup library is missing'
+    while read -r name path; do
+        cp -L "$path" "$root/lib/$name"
+    done < "$work/libs"
+fi
+
+(cd "$root" && find . -print) > "$work/files"
+(cd "$root" && cpio --quiet -o -H newc -R 0:0) < "$work/files" > "$work/initrd"
+output_tmp=$(mktemp "${output}.XXXXXX")
+gzip -n -9c "$work/initrd" > "$output_tmp"
+chmod 0644 "$output_tmp"
+mv -f -- "$output_tmp" "$output"
+output_tmp=

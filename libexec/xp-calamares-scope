@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Expose inactive whole disks to the graphical partition editor."""
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+
+def mounted_devices():
+    active = set()
+    namespaces = set()
+    for process in Path("/proc").glob("[0-9]*"):
+        try:
+            namespace = (process / "ns/mnt").stat().st_ino
+            if namespace in namespaces:
+                continue
+            entries = (process / "mountinfo").read_text().splitlines()
+        except OSError:
+            continue
+        namespaces.add(namespace)
+        for entry in entries:
+            fields = entry.split()
+            active.add(fields[2])
+            source = fields[fields.index("-") + 2]
+            if source.startswith("/dev/"):
+                active.add(source)
+    swaps = Path("/proc/swaps")
+    if swaps.exists():
+        active.update(line.split()[0] for line in swaps.read_text().splitlines()[1:])
+    return active
+
+
+def device_tree():
+    output = subprocess.check_output(
+        ["lsblk", "--json", "--paths", "--tree", "--output", "NAME,TYPE,MAJ:MIN,MOUNTPOINTS"],
+        text=True,
+    )
+    return json.loads(output)["blockdevices"]
+
+
+def nodes(row):
+    yield row
+    for child in row.get("children", []):
+        yield from nodes(child)
+
+
+def is_idle(disk, active):
+    for entry in nodes(disk):
+        device_id = entry["maj:min"]
+        if (entry["name"] in active or device_id in active
+                or any(entry.get("mountpoints") or [])):
+            return False
+        sys = Path("/sys/dev/block") / device_id
+        if not sys.exists() or any((sys / "holders").iterdir()):
+            return False
+    return True
+
+
+def prepare(command):
+    active = mounted_devices()
+    tree = device_tree()
+    available = [disk for disk in tree if disk["type"] in {"disk", "loop"}
+                 and is_idle(disk, active)]
+    visible = {entry["maj:min"] for disk in available for entry in nodes(disk)}
+
+    # The process already has a private mount namespace. Bind over the real
+    # device nodes so all their aliases also become unavailable to Calamares.
+    for entry in Path("/sys/dev/block").iterdir():
+        if entry.name in visible:
+            continue
+        metadata = dict(line.split("=", 1) for line in
+                        (entry / "uevent").read_text().splitlines() if "=" in line)
+        dev = Path("/dev") / metadata["DEVNAME"]
+        if dev.exists() and stat.S_ISBLK(dev.stat().st_mode):
+            subprocess.run(["mount", "--bind", "/dev/null", str(dev)], check=True)
+
+    os.environ["XP_CALAMARES_DEVICES"] = ",".join(disk["maj:min"] for disk in available)
+    os.execv(command[0], command)
+
+
+def verify():
+    ids = set(filter(None, os.environ.get("XP_CALAMARES_DEVICES", "").split(",")))
+    active = mounted_devices()
+    disks = {disk["maj:min"]: disk for disk in device_tree()}
+    if not ids or any(device not in disks or not is_idle(disks[device], active)
+                      for device in ids):
+        sys.exit("An installable disk became active. Close the installer and reopen it.")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--verify"]:
+        verify()
+    elif len(sys.argv) >= 2:
+        prepare(sys.argv[1:])
+    else:
+        sys.exit("usage: xp-calamares-scope CALAMARES [OPTIONS]")

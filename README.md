@@ -1,0 +1,65 @@
+# χρ
+
+`xp` is a typo based on an ancient legacy system whose name was widespread
+across The Empire for quite some time before gradually fading.
+
+χρ installs all twelve ix packages. It uses Calamares for the graphical
+installer, and the same deployment code from a text installer. Calamares is
+the installer used by the NixOS graphical media. This one installs ix and
+ships on a Debian live environment. The installed packages come from ix's
+`logos`.
+
+## Build and boot the media
+
+Put an ix checkout with the `sys/xp` port and dm-crypt kernel support next
+to this repo. Build with GNU Make and Docker on x86-64 Linux.
+
+```sh
+make iso IX=../ix
+```
+
+Boot `build/xp.iso` on an x86-64 machine with UEFI and Secure Boot disabled.
+The boot menu offers the graphical installer, the text installer and a text
+installer on the serial console. Calamares provides whole-disk and manual
+partitioning on idle disks. Choose the guided partition flow to use a shared
+ESP on a running system or to unlock an existing LUKS volume. The storage
+screen identifies the operations that erase data.
+
+## Use a running Linux system
+
+```sh
+make gui IX=../ix
+make tui IX=../ix
+```
+
+The host needs Python 3, util-linux, the filesystem tools for your choices,
+and `cryptsetup`, `cpio`, `readelf` and `ldd` for encrypted installs. The
+graphical mode uses Calamares and Zenity. On NixOS the launcher can obtain
+Calamares through the configured nixpkgs registry. `make prepare` stages the
+full ix tree on its own. You can pass a prepared tree to `bin/xp gui` or
+`bin/xp tui` to open the installer without rebuilding or making an ISO.
+
+The text installer can open `cfdisk`, install onto a selected partition, or
+reformat a selected partition after you type its exact erase confirmation.
+For existing LUKS it prompts for the current passphrase and lets you keep or
+format the filesystem inside the container. The keep option requires an empty
+root filesystem. For a new LUKS2 container it prompts for a new passphrase.
+The original small ix-native installer is available as `xp minimal`.
+
+## Boot the installed ix
+
+The installer puts Limine, its config and the ix kernel under `/EFI/ix` on
+the selected ESP. A new empty ESP also gets the standard UEFI fallback.
+On a shared ESP, pick `\EFI\ix\ix.efi` in firmware or add it to the current
+boot manager. For systemd-boot with the ESP at `/boot`, create a menu entry
+once after installation.
+
+```sh
+sudo sh -ec '
+    set -C
+    printf "%s\n" "title ix" "efi /EFI/ix/ix.efi" > /boot/loader/entries/ix.conf
+'
+```
+
+The encrypted root asks for the LUKS passphrase during boot. The installer
+records the root mount in `/etc/fstab` and the LUKS UUID in `/etc/crypttab`.

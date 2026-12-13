@@ -1,0 +1,26 @@
+---
+componentName: xp
+welcomeStyleCalamares: false
+windowSize: 840px,560px
+windowPlacement: center
+sidebar: widget
+navigation: widget
+
+strings:
+    productName: ix
+    shortProductName: ix
+    versionedName: ix
+    shortVersionedName: ix
+    bootloaderEntryName: ix
+    productUrl: https://github.com/new-human-shell/ix
+    supportUrl: https://github.com/new-human-shell/cp/issues
+
+style:
+    SidebarBackground: "#29313b"
+    SidebarText: "#ffffff"
+    SidebarTextCurrent: "#161c20"
+    SidebarBackgroundCurrent: "#abc9b3"
+
+slideshow: []
+
+images: {}

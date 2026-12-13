@@ -1,0 +1,433 @@
+#!/bin/sh
+set -eu
+export LC_ALL=C
+unset CDPATH TAR_OPTIONS
+
+die() { printf 'xp: %s\n' "$*" >&2; exit 1; }
+usage() {
+    printf '%s\n' 'xp [plan|install ROOT_PARTITION EFI_PARTITION [IX_ROOT]]' \
+        'Run xp without arguments to choose partitions interactively.'
+}
+
+# Obtain partition identity from the kernel, even without udev or lsblk.
+device_number() (
+    numbers=$(stat -Lc '%t %T' "$1") || exit 1
+    set -- $numbers
+    [ "$#" -eq 2 ] || exit 1
+    printf '%s:%s\n' "$((0x$1))" "$((0x$2))"
+)
+uevent() { sed -n "s/^$2=//p" "/sys/dev/block/$1/uevent"; }
+
+partition() (
+    disk=$(realpath -e "$1") || die "cannot resolve $1"
+    [ -b "$disk" ] || die "$disk is not a block device"
+    number=$(device_number "$disk") || die "cannot identify $disk"
+    [ -r "/sys/dev/block/$number/partition" ] || die "$disk is not a partition"
+    printf '%s\n' "$disk"
+)
+
+guid() { printf '%s\n' "$1" | grep -qE '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'; }
+
+# The GPT header and partition entries are little-endian, like ix's x86-64 CPU.
+# Limit reads to the real disk and its existing partition index.
+read_number() { od -An -j "$2" -N "$3" -t "u$3" "$1" | tr -d '[:space:]'; }
+read_hex() { od -An -j "$2" -N "$3" -tx1 "$1" | tr -d '[:space:]'; }
+
+gpt_esp() (
+    child=$(realpath -e "/sys/dev/block/$1") || exit 1
+    parent=${child%/*}
+    disk=/dev/${parent##*/}
+    [ -b "$disk" ] && [ "$(device_number "$disk")" = "$(cat "$parent/dev")" ] || exit 1
+    sector=$(cat "$parent/queue/logical_block_size")
+    case $sector in 512|1024|2048|4096) ;; *) exit 1 ;; esac
+    [ "$(read_hex "$disk" "$sector" 8)" = 4546492050415254 ] || exit 1
+    table=$(read_number "$disk" "$((sector + 72))" 8)
+    entries=$(read_number "$disk" "$((sector + 80))" 4)
+    width=$(read_number "$disk" "$((sector + 84))" 4)
+    index=$(cat "$child/partition")
+    # The largest signed byte offset must remain representable in shell arithmetic.
+    case $table in ''|*[!0-9]*) exit 1 ;; esac
+    [ "${#table}" -le 15 ] && [ "$table" -ge 2 ] || exit 1
+    [ "$width" -ge 128 ] && [ "$width" -le 4096 ] && [ "$index" -le "$entries" ] || exit 1
+    offset=$((table * sector + (index - 1) * width))
+    [ "$offset" -lt "$(($(cat "$parent/size") * 512 - 128))" ] || exit 1
+    # EFI System Partition type C12A7328-F81F-11D2-BA4B-00A0C93EC93B.
+    [ "$(read_hex "$disk" "$offset" 16)" = 28732ac11ff8d211ba4b00a0c93ec93b ] || exit 1
+    # Match the GPT entry's little-endian UUID to the partition Linux discovered.
+    uuid=$(read_hex "$disk" "$((offset + 16))" 16 | sed 's/^\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(....\)/\4\3\2\1-\6\5-\8\7-\9-/')
+    [ "$uuid" = "$esp_partuuid" ]
+)
+
+fs_value() { blkid -o value -s "$2" "$1"; }
+
+device_idle() (
+    for holder in /sys/dev/block/"$1"/holders/*; do
+        [ ! -e "$holder" ] || die "$2 is in use by ${holder##*/}"
+    done
+    [ "$(cat "/sys/dev/block/$1/ro")" = 0 ] || die "$2 is read-only"
+    if [ -r /proc/swaps ]; then
+        while read -r swap rest; do
+            [ -b "$swap" ] || continue
+            [ "$(device_number "$swap")" != "$1" ] || die "$2 is active swap"
+        done < /proc/swaps
+    fi
+)
+
+check_root_unmounted() {
+    active=$(awk -v number="$root_number" '$3 == number { print $5; exit }' /proc/self/mountinfo) || die 'cannot inspect mounts'
+    [ -z "$active" ] || die "$target is mounted"
+    if [ "$root_type" = btrfs ] && [ -d "/sys/fs/btrfs/$root_uuid" ]; then
+        die "$target has an active Btrfs filesystem"
+    fi
+    if [ "$root_type" = ext4 ] && [ -d "/sys/fs/ext4/$(uevent "$root_number" DEVNAME)" ]; then
+        die "$target has an active ext4 filesystem"
+    fi
+}
+
+check_root_mount() {
+    awk -v number="$root_number" -v dir="$root_path" -v type="$root_type" -v device="$target" -v writing="$1" '
+        $4 == "/" && $5 == dir {
+            for (i=7; i<=NF && $i!="-"; i++);
+            match_device = $3 == number || (type == "btrfs" && $(i+2) == device)
+            if ($(i+1) == type && match_device && (!writing || $6 ~ /(^|,)rw(,|$)/)) ok=1
+        }
+        END { exit !ok }
+    ' /proc/self/mountinfo || die "$target is not mounted as expected"
+    if [ "$root_type" = btrfs ]; then
+        set -- "/sys/fs/btrfs/$root_uuid/devices/"*
+        [ "$#" -eq 1 ] && [ "$(cat "$1/dev")" = "$root_number" ] || die 'Btrfs backing device differs from the selected partition'
+    fi
+}
+
+check_root_state() {
+    case $root_type in
+        ext4)
+            # s_feature_incompat (0x60) bit 2 asks the kernel to replay the journal.
+            features=$(read_number "$target" 1120 4)
+            [ -n "$features" ] && [ "$((features & 4))" -eq 0 ] || die "$target needs ext4 journal recovery"
+            ;;
+        btrfs)
+            # Primary superblock at 64 KiB. Check num_devices and log_root.
+            [ "$(read_number "$target" $((65536 + 136)) 8)" = 1 ] || die "$target is not single-device Btrfs"
+            [ "$(read_number "$target" $((65536 + 96)) 8)" = 0 ] || die "$target needs Btrfs log recovery"
+            ;;
+    esac
+}
+
+# Reuse a single whole-filesystem VFAT mount when it already exists, as on
+# hosts mounting their ESP at /boot. A bind, overmount or nested mount is unsafe.
+esp_mount() (
+    encoded=$(awk -v number="$esp_number" '
+        $3 == number {
+            count++
+            valid = ($4 == "/")
+            for (i=7; i<=NF && $i!="-"; i++);
+            valid = valid && $(i+1) == "vfat"
+            path = $5
+        }
+        END { if (count && (count != 1 || !valid)) exit 1; if (count) print path }
+    ' /proc/self/mountinfo) || die "$esp has an unexpected mount"
+    [ -n "$encoded" ] || exit 0
+    case $encoded in *\\*|/) die "$esp has an unsupported mount path" ;; esac
+    awk -v dir="$encoded" '
+        $5 == dir { count++ }
+        index($5, dir "/") == 1 { nested=1 }
+        END { exit count != 1 || nested }
+    ' /proc/self/mountinfo || die "$esp has overlapping mounts"
+    printf '%s\n' "$encoded"
+)
+
+check_esp_mount() {
+    awk -v number="$esp_number" -v dir="$esp_path" -v writing="$1" '
+        $3 == number && $4 == "/" && $5 == dir {
+            for (i=7; i<=NF && $i!="-"; i++);
+            if ($(i+1) == "vfat" && (!writing || $6 ~ /(^|,)rw(,|$)/)) ok=1
+        }
+        END { exit !ok }
+    ' /proc/self/mountinfo || die "$esp is not mounted as expected at $esp_path"
+}
+
+empty_root() {
+    if [ "$root_type" = btrfs ]; then
+        [ ! -e "$root_path/ix" ] && [ ! -L "$root_path/ix" ] || die 'ix already exists at the top level of Btrfs'
+        return
+    fi
+    if [ -e "$root_path/lost+found" ]; then
+        [ -d "$root_path/lost+found" ] && [ ! -L "$root_path/lost+found" ] || die 'unexpected lost+found on root'
+        contents=$(find "$root_path/lost+found" -mindepth 1 -maxdepth 1 -print -quit) || die 'cannot inspect lost+found'
+        [ -z "$contents" ] || die 'lost+found on root is not empty'
+        contents=$(find "$root_path" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit) || die 'cannot inspect root'
+    else
+        contents=$(find "$root_path" -mindepth 1 -maxdepth 1 -print -quit) || die 'cannot inspect root'
+    fi
+    [ -z "$contents" ] || die "$target is not empty"
+}
+
+empty_boot_path() {
+    if [ -e "$esp_path/EFI" ] || [ -L "$esp_path/EFI" ]; then
+        [ -d "$esp_path/EFI" ] && [ ! -L "$esp_path/EFI" ] || die 'unexpected EFI directory entry'
+    fi
+    [ ! -e "$esp_path/EFI/ix" ] && [ ! -L "$esp_path/EFI/ix" ] || die 'EFI/ix already exists on the ESP'
+}
+
+assert_devices() {
+    [ "$(device_number "$target")" = "$root_number" ] &&
+        [ "$(uevent "$root_number" PARTUUID)" = "$root_partuuid" ] &&
+        [ "$(uevent "$root_number" DISKSEQ)" = "$root_sequence" ] || die 'root device changed'
+    [ "$(device_number "$esp")" = "$esp_number" ] &&
+        [ "$(uevent "$esp_number" PARTUUID)" = "$esp_partuuid" ] &&
+        [ "$(uevent "$esp_number" DISKSEQ)" = "$esp_sequence" ] || die 'EFI device changed'
+}
+
+source_files() {
+    level=conveniences
+    base=${source%/}
+    awk -v count="${#level}" '
+        !/^sys\/[a-z0-9_-]+$/ || seen[$0]++ { bad=1 }
+        END { exit bad || NR != count || $0 != "sys/xp" }
+    ' "$base/etc/ix-ports" || die "$source does not contain a full $level build"
+    for name in bin etc include lib nix src usr boot; do
+        [ -d "$base/$name" ] && [ ! -L "$base/$name" ] || die "missing ix source directory $name"
+    done
+    for name in init boot/linux boot/cmdline lib/ix/BOOTX64.EFI bin/xp; do
+        [ -s "$base/$name" ] && [ ! -L "$base/$name" ] || die "missing ix source file $name"
+    done
+    if [ "$source" = / ]; then
+        awk '$5 == "/" { for (i=7; i<=NF && $i!="-"; i++); type=$(i+1) }
+            END { exit type !~ /^(rootfs|ramfs|tmpfs)$/ }' /proc/self/mountinfo ||
+            die 'use a staged full ix build or a live ix RAM boot as the source'
+    fi
+    XP_SOURCE="$base" awk '
+        {
+            dir=$5
+            gsub(/\\040/, " ", dir); gsub(/\\011/, "\t", dir)
+            gsub(/\\012/, "\n", dir); gsub(/\\134/, "\\", dir)
+            base=ENVIRON["XP_SOURCE"] "/"
+            if (index(dir, base) != 1) next
+            path=substr(dir, length(base)+1)
+            if (path ~ /^(bin|etc|include|lib|nix|src|usr|boot|init)(\/|$)/) {
+                print dir; found=1
+            }
+        }
+        END { exit found }
+    ' /proc/self/mountinfo >&2 || die 'the source contains mounted files in the install tree'
+}
+
+cleanup() {
+    result=$?
+    trap - EXIT HUP INT TERM
+    if [ -n "$archive_pid" ]; then kill "$archive_pid" 2>/dev/null || :; wait "$archive_pid" 2>/dev/null || :; fi
+    # Only these private staging directories were created by xp.
+    if [ -n "$root_stage" ]; then rm -rf -- "$root_stage" || result=1; fi
+    if [ -n "$esp_stage" ]; then rm -rf -- "$esp_stage" || result=1; fi
+    if [ "$esp_mounted" = 1 ]; then umount "$esp_path" || result=1; fi
+    if [ "$root_mounted" = 1 ]; then umount "$root_path" || result=1; fi
+    if [ -n "$work" ]; then
+        if [ -p "$work/payload" ]; then rm -- "$work/payload" || result=1; fi
+        for dir in "$work/esp" "$work/root" "$work"; do
+            if [ -d "$dir" ]; then rmdir "$dir" || result=1; fi
+        done
+    fi
+    if [ "$result" != 0 ] && [ "$root_started" = 1 ]; then
+        printf '%s\n' 'xp: installation was interrupted after publishing files. Inspect the partitions before retrying.' >&2
+    fi
+    exit "$result"
+}
+
+copy_root() {
+    # Use a FIFO to observe both tar exits without requiring shell pipefail.
+    mkfifo "$work/payload"
+    tar -C "$source" --owner=0 --group=0 --exclude=src/ix/mnt \
+        --exclude='src/ix/src/*/*/src' -cf "$work/payload" \
+        bin etc include lib nix src usr init boot/linux boot/cmdline &
+    archive_pid=$!
+    tar -xpf "$work/payload" -C "$payload_root" || die 'cannot unpack the ix system'
+    status=0
+    wait "$archive_pid" || status=$?
+    archive_pid=
+    [ "$status" -eq 0 ] || die 'cannot read the ix system'
+    mkdir -m 755 "$payload_root/dev" "$payload_root/proc" "$payload_root/sys"
+    mkdir -m 700 "$payload_root/root"
+    mkdir -m 1777 "$payload_root/tmp"
+}
+
+write_boot() {
+    mkdir -p "$esp_path/EFI"
+    empty_boot_path
+    esp_stage=$(mktemp -d "$esp_path/EFI/.xp.XXXXXX")
+    cp "$payload_root/lib/ix/BOOTX64.EFI" "$esp_stage/ix.efi"
+    cp "$payload_root/boot/linux" "$esp_stage/linux"
+    options="root=PARTUUID=$root_partuuid rootfstype=$root_type rootwait rw init=/init"
+    if [ "$root_type" = btrfs ]; then options="$options rootflags=subvol=ix"; fi
+    {
+        printf 'serial: yes\ntimeout: 5\n'
+        for console in tty0 ttyS0; do
+            if [ "$console" = tty0 ]; then printf '/ix\n'; else printf '/ix (serial)\n'; fi
+            printf '  protocol: linux\n  path: boot():/EFI/ix/linux\n  textmode: yes\n'
+            printf '  cmdline: %s console=%s quiet mac80211_hwsim.radios=0\n' "$options" "$console"
+        done
+    } > "$esp_stage/limine.conf"
+}
+
+case ${1-} in -h|--help) usage; exit 0 ;; esac
+[ "$(id -u)" = 0 ] || die 'run as root to inspect partitions and mount filesystems'
+[ "$(uname -m)" = x86_64 ] || die 'this build installs x86-64 UEFI ix'
+namespace=$(readlink /proc/self/ns/mnt) || die 'cannot identify the mount namespace'
+if [ -n "${XP_PARENT_MOUNT_NS-}" ]; then
+    [ "$namespace" != "$XP_PARENT_MOUNT_NS" ] || die 'cannot unshare the mount namespace'
+    # Box needs a filesystem type if its autodetection cannot find one. The
+    # kernel ignores that placeholder for a mount propagation change.
+    mount -o rslave none / 2>/dev/null || mount -t xp -o rslave none / || die 'cannot isolate installer mounts'
+    unset XP_PARENT_MOUNT_NS
+else
+    script=$(realpath -e "$0") || die 'cannot locate xp'
+    export XP_PARENT_MOUNT_NS=$namespace
+    exec unshare -m /bin/sh "$script" "$@"
+fi
+
+if [ "$#" -eq 0 ]; then
+    printf '%s\n' 'xp installs a full ix build on ext4 or in a Btrfs subvolume.' 'Partitions visible to Linux:'
+    for entry in /sys/class/block/*; do
+        [ -r "$entry/partition" ] || continue
+        name=/dev/${entry##*/}
+        [ -b "$name" ] || continue
+        info=$(blkid "$name" 2>/dev/null | tr -cd ' -~')
+        printf '  %s\n' "${info:-$name}"
+    done
+    printf 'Root partition device: '
+    IFS= read -r target || die 'no root partition selected'
+    printf 'EFI System Partition device: '
+    IFS= read -r esp || die 'no EFI partition selected'
+    set -- install "$target" "$esp"
+fi
+[ "$#" -ge 3 ] && [ "$#" -le 4 ] || { usage >&2; exit 1; }
+action=$1
+case $action in plan|install) ;; *) usage >&2; exit 1 ;; esac
+source=$(realpath -e "${4:-/}") || die 'cannot find the ix source'
+source_files
+target=$(partition "$2") || exit 1
+esp=$(partition "$3") || exit 1
+root_number=$(device_number "$target")
+esp_number=$(device_number "$esp")
+[ "$root_number" != "$esp_number" ] || die 'root and ESP must be different partitions'
+root_partuuid=$(uevent "$root_number" PARTUUID)
+esp_partuuid=$(uevent "$esp_number" PARTUUID)
+guid "$root_partuuid" && guid "$esp_partuuid" || die 'root and ESP must have GPT partition UUIDs'
+[ "$root_partuuid" != "$esp_partuuid" ] || die 'root and ESP share a GPT partition UUID'
+# Linux locates root by PARTUUID at boot. It must name exactly one visible partition.
+for entry in /sys/class/block/*/uevent; do
+    [ "$entry" -ef "/sys/dev/block/$root_number/uevent" ] && continue
+    if grep -qFx "PARTUUID=$root_partuuid" "$entry"; then die 'duplicate root PARTUUID'; fi
+done
+root_sequence=$(uevent "$root_number" DISKSEQ)
+esp_sequence=$(uevent "$esp_number" DISKSEQ)
+gpt_esp "$esp_number" || die "$esp is not a GPT EFI System Partition"
+root_type=$(fs_value "$target" TYPE) || die "cannot identify the filesystem on $target"
+root_uuid=$(fs_value "$target" UUID) || die "cannot identify the filesystem UUID on $target"
+guid "$root_uuid" || die "invalid filesystem UUID on $target"
+[ "$(fs_value "$esp" TYPE)" = vfat ] || die "$esp does not contain a FAT filesystem"
+case $root_type in
+    ext4) read_options=ro,noload; write_options=rw ;;
+    btrfs)
+        read_options=ro,rescue=nologreplay,nodiscard,subvolid=5
+        write_options=rw,nodiscard,subvolid=5
+        [ -x "$base/lib/ix/subvolume" ] || die 'the ix source is missing its Btrfs subvolume tool'
+        ;;
+    *) die "$target must contain ext4 or single-device Btrfs" ;;
+esac
+
+# An open, locked inode serializes xp runs and retains the selected device alias.
+exec 7< "$target" 8< "$esp"
+flock -n 7 && flock -n 8 || die 'another installer is inspecting the partitions'
+assert_devices
+device_idle "$root_number" "$target"
+device_idle "$esp_number" "$esp"
+check_root_unmounted
+check_root_state
+
+work= root_mounted=0 esp_mounted=0 root_stage= esp_stage= archive_pid= root_started=0
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+work=$(mktemp -d /tmp/xp.XXXXXX)
+mkdir "$work/root" "$work/esp"
+root_path=$work/root
+esp_path=$(esp_mount) || exit 1
+mount -t "$root_type" -o "$read_options,nosuid,nodev,noexec" "$target" "$root_path"
+root_mounted=1
+check_root_mount 0
+empty_root
+if [ -z "$esp_path" ]; then
+    esp_path=$work/esp
+    mount -t vfat -o ro,nosuid,nodev,noexec "$esp" "$esp_path"
+    esp_mounted=1
+fi
+check_esp_mount 0
+empty_boot_path
+
+root_label=$(fs_value "$target" LABEL 2>/dev/null | tr -cd ' -~')
+printf 'Install ix from %s\nRoot: %s (%s, label %s, PARTUUID %s)\n' "$source" "$target" "$root_type" "${root_label:--}" "$root_partuuid"
+if [ "$root_type" = btrfs ]; then printf 'Btrfs: create a new top-level subvolume named ix\n'; fi
+printf 'EFI:  %s (PARTUUID %s), directory /EFI/ix\n' "$esp" "$esp_partuuid"
+[ "$action" = install ] || exit 0
+printf 'Type %s to install, or press Enter to cancel: ' "$target"
+IFS= read -r answer || exit 1
+if [ "$answer" != "$target" ]; then printf 'Cancelled.\n'; exit 0; fi
+
+assert_devices
+if [ "$esp_mounted" = 0 ]; then check_esp_mount 1; fi
+umount "$root_path"
+root_mounted=0
+check_root_unmounted
+check_root_state
+device_idle "$root_number" "$target"
+mount -t "$root_type" -o "$write_options,nosuid,nodev,noexec" "$target" "$root_path"
+root_mounted=1
+check_root_mount 1
+empty_root
+if [ "$esp_mounted" = 1 ]; then
+    umount "$esp_path"
+    esp_mounted=0
+    device_idle "$esp_number" "$esp"
+    mount -t vfat -o rw,nosuid,nodev,noexec "$esp" "$esp_path"
+    esp_mounted=1
+fi
+check_esp_mount 1
+root_stage=$(mktemp -d "$root_path/.xp.XXXXXX")
+payload_root=$root_stage
+if [ "$root_type" = btrfs ]; then
+    payload_root=$root_stage/ix
+    "$base/lib/ix/subvolume" "$root_stage" ix
+fi
+copy_root
+assert_devices
+write_boot
+empty_boot_path
+root_started=1
+for path in "$root_stage"/*; do
+    dest=$root_path/${path##*/}
+    [ ! -e "$dest" ] && [ ! -L "$dest" ] || die 'a root destination appeared during installation'
+    mv -nT "$path" "$dest" || die 'cannot publish root files'
+    [ ! -e "$path" ] && [ ! -L "$path" ] || die 'a root destination appeared during installation'
+done
+rmdir "$root_stage"
+root_stage=
+sync
+
+# Reserve the final ESP directory without replacing an existing entry. Publish
+# the loader as the last rename, after its configuration and kernel are present.
+boot_path=$esp_path/EFI/ix
+mkdir "$boot_path" || die 'cannot reserve EFI/ix'
+for file in linux limine.conf ix.efi; do
+    mv -nT "$esp_stage/$file" "$boot_path/$file" || die 'cannot publish EFI files'
+    [ ! -e "$esp_stage/$file" ] || die 'an EFI destination appeared during installation'
+done
+rmdir "$esp_stage"
+esp_stage=
+sync
+if [ "$esp_mounted" = 1 ]; then umount "$esp_path"; esp_mounted=0; fi
+umount "$root_path"
+root_mounted=0
+root_started=0
+printf '%s\n' 'ix installed. In your UEFI boot menu, choose EFI/ix/ix.efi on the ESP.'

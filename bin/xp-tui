@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+import argparse
+import contextlib
+import fcntl
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+PREFIX = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PREFIX / "libexec"))
+sys.dont_write_bytecode = True
+from xp_storage import (  # noqa: E402
+    ESP_TYPE, FILESYSTEMS, InstallError, Partition, block, block_mounts,
+    check_boot_directory, check_btrfs_device, check_empty, check_source, crypt_image, mount_flags, mounts,
+    printable, probe, require_guid, require_inactive, run, whole_mount,
+)
+
+MODES = {
+    "keep": "Use an existing empty ext4 or Btrfs filesystem",
+    "ext4": "Erase the partition and format it as ext4",
+    "btrfs": "Erase the partition and format it as Btrfs",
+    "luks-keep": "Unlock existing LUKS and use its empty filesystem",
+    "luks-ext4": "Unlock existing LUKS and erase its contents for ext4",
+    "luks-btrfs": "Unlock existing LUKS and erase its contents for Btrfs",
+    "new-luks-ext4": "Erase the partition and create LUKS2 with ext4",
+    "new-luks-btrfs": "Erase the partition and create LUKS2 with Btrfs",
+}
+
+
+def ask(question):
+    try:
+        return input(question)
+    except EOFError:
+        raise InstallError("Cancelled") from None
+
+
+def list_partitions():
+    print("Partitions visible to Linux:")
+    for entry in sorted(Path("/sys/class/block").iterdir()):
+        device = Path("/dev") / entry.name
+        if not (entry / "partition").exists() or not device.is_block_device():
+            continue
+        try:
+            info = probe(device)
+        except subprocess.CalledProcessError:
+            info = {}
+        filesystem = info.get("TYPE", "")
+        label = printable(info.get("LABEL", info.get("PART_ENTRY_NAME", "")))
+        print(f"  {str(device):<22} {filesystem:<13} {label}")
+
+
+def editor():
+    print("Disks visible to Linux:")
+    print(run("lsblk", "--nodeps", "--paths", "-o", "NAME,SIZE,MODEL,TYPE", capture=True), end="")
+    choice = ask("Open the partition editor for device (Enter cancels): ")
+    if not choice:
+        return
+    disk, disk_sys, rdev = block(choice)
+    if (disk_sys / "partition").exists() or (disk_sys / "ro").read_text().strip() != "0":
+        raise InstallError("Select a writable whole disk")
+    require_inactive(disk, disk_sys, rdev)
+    for part in disk_sys.iterdir():
+        if (part / "partition").is_file():
+            require_inactive(*block(Path("/dev") / part.name))
+    if ask(f"Type {disk} to open its partition editor: ") != str(disk):
+        return
+    run("cfdisk", str(disk))
+
+
+def choose(args):
+    print("xp — install all twelve ix packages")
+    print("Select a root partition and an EFI System Partition. Enter cancels.")
+    while not args.root:
+        list_partitions()
+        choice = ask("Root partition device, or type partition to open cfdisk: ")
+        if choice == "partition":
+            editor()
+        elif choice:
+            args.root = choice
+        else:
+            return False
+    if not args.esp:
+        args.esp = ask("EFI System Partition device: ")
+        if not args.esp:
+            return False
+    if not args.mode:
+        partition = Partition.read(args.root)
+        kind = probe(partition.path).get("TYPE")
+        keys = [name for name in MODES if name.startswith("luks-") == (kind == "crypto_LUKS")]
+        if kind == "crypto_LUKS":
+            keys += [name for name in MODES if name != "keep" and not name.startswith("luks-")]
+        for index, name in enumerate(keys, start=1):
+            print(f"  {index}. {MODES[name]}")
+        selection = ask("How should xp prepare the root partition? ")
+        if not selection:
+            return False
+        if not selection.isdecimal() or not 1 <= int(selection) <= len(keys):
+            raise InstallError("Choose a listed action")
+        args.mode = keys[int(selection) - 1]
+    if not args.format_esp:
+        if probe(Partition.read(args.esp).path).get("TYPE") == "vfat":
+            agree = ask("Keep the existing files on the EFI partition? [Y/n] ").lower()
+            args.format_esp = agree in {"n", "no"}
+        else:
+            agree = ask("The ESP needs FAT32. Format it? [y/N] ").lower()
+            if agree not in {"y", "yes"}:
+                return False
+            args.format_esp = True
+    return True
+
+
+def boot_esp(partition):
+    existing = block_mounts(partition.path, partition.rdev)
+    if not existing:
+        return None
+    if len(existing) != 1:
+        raise InstallError("The ESP has more than one active mount")
+    selected = existing[0]
+    if selected.path == Path("/") or selected.fsroot != "/" or selected.fstype != "vfat":
+        raise InstallError("The ESP mount has an unexpected shape")
+    for mount in mounts():
+        if mount.path != selected.path and mount.path.is_relative_to(selected.path):
+            raise InstallError(f"Unexpected mount under the ESP: {mount.path}")
+    return selected.path
+
+
+def check_tools(mode, format_esp):
+    tools = ["blkid", "mount", "umount", "tar", "mv"]
+    if mode != "keep":
+        if "luks" in mode:
+            tools.append("cryptsetup")
+        if not mode.endswith("keep"):
+            tools += ["wipefs", f"mkfs.{mode.rsplit('-', 1)[-1]}"]
+    if format_esp:
+        tools += ["wipefs", "mkfs.fat"]
+    missing = [tool for tool in tools if not shutil.which(tool)]
+    if missing:
+        raise InstallError("Install these host tools first: " + ", ".join(missing))
+
+
+@contextlib.contextmanager
+def mounted(device, destination, filesystem, options):
+    run("mount", "-t", filesystem, "-o", options, "--", str(device), str(destination))
+    try:
+        yield destination
+    finally:
+        run("umount", "--", str(destination))
+
+
+@contextlib.contextmanager
+def open_root(partition, mode, password_fd):
+    path = partition.path
+    if "luks" not in mode:
+        yield path, ""
+        return
+    if mode.startswith("new-luks-"):
+        run("cryptsetup", "luksFormat", "--type", "luks2", str(path))
+    uuid = require_guid(probe(path).get("UUID", ""), "LUKS UUID")
+    name = f"xp-install-{os.getpid()}"
+    arguments = ["cryptsetup", "open", "--type", "luks", str(path), name]
+    if password_fd is None:
+        run(*arguments)
+    else:
+        arguments += ["--key-file", f"/proc/self/fd/{password_fd}"]
+        subprocess.run(arguments, check=True, pass_fds=(password_fd,))
+    try:
+        yield Path(f"/dev/mapper/{name}"), uuid
+    finally:
+        run("cryptsetup", "close", name)
+
+
+def ensure_clean_kernel_mount(device, filesystem):
+    if filesystem == "ext4":
+        with device.open("rb") as disk:
+            disk.seek(1120)
+            flags = int.from_bytes(disk.read(4), "little")
+        if flags & 4:
+            raise InstallError(f"{device} needs ext4 journal recovery")
+    if filesystem == "btrfs":
+        with device.open("rb") as disk:
+            disk.seek(65536 + 96)
+            log_root = int.from_bytes(disk.read(8), "little")
+            disk.seek(65536 + 136)
+            count = int.from_bytes(disk.read(8), "little")
+        if count != 1 or log_root:
+            raise InstallError("Choose single-device Btrfs with a clean transaction log")
+
+
+def verify_retained_root(device, directory, filesystem):
+    ensure_clean_kernel_mount(device, filesystem)
+    with mounted(device, directory, filesystem, mount_flags(filesystem, True)):
+        if filesystem == "btrfs":
+            uuid = require_guid(probe(device).get("UUID", ""), "root filesystem UUID")
+            check_btrfs_device(device, uuid)
+        check_empty(directory)
+
+
+def format_root(device, filesystem):
+    device, sys_block, rdev = block(device)
+    require_inactive(device, sys_block, rdev)
+    if (sys_block / "ro").read_text().strip() != "0":
+        raise InstallError(f"{device} is read-only")
+    run("wipefs", "--all", "--lock=no", "--", str(device))
+    force = "-F" if filesystem == "ext4" else "-f"
+    run(f"mkfs.{filesystem}", force, "-L", "ix", str(device))
+
+
+def install(args):
+    mode = args.mode
+    source = check_source(args.source)
+    root = Partition.read(args.root)
+    esp = Partition.read(args.esp)
+    if root.rdev == esp.rdev or root.gpt_type == ESP_TYPE or esp.gpt_type != ESP_TYPE:
+        raise InstallError("Choose separate Linux root and GPT EFI System partitions")
+    root_kind = probe(root.path).get("TYPE")
+    if mode.startswith("luks-") and root_kind != "crypto_LUKS":
+        raise InstallError(f"{root.path} is not an existing LUKS container")
+    if args.password_fd is not None and (args.password_fd <= 2 or not mode.startswith("luks-")):
+        raise InstallError("Pass the existing LUKS passphrase in a separate file descriptor")
+    if mode == "keep" and root_kind not in FILESYSTEMS:
+        raise InstallError("The existing root must contain ext4 or Btrfs")
+    if not args.format_esp and probe(esp.path).get("TYPE") != "vfat":
+        raise InstallError("Choose a FAT EFI System Partition or explicitly format one")
+    check_tools(mode, args.format_esp)
+    with contextlib.ExitStack() as stack:
+        for partition in (root, esp):
+            handle = stack.enter_context(partition.path.open("rb"))
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise InstallError(f"{partition.path} is locked by another installer") from None
+            partition.confirm_identity()
+            partition.require_writable()
+        require_inactive(root.path, root.sys, root.rdev)
+        esp_present = boot_esp(esp)
+        if args.format_esp and esp_present:
+            raise InstallError(f"Unmount {esp.path} before choosing to format it")
+        print(f"Source: {source}")
+        print(f"Root:   {root.path} ({root.partuuid})")
+        print(f"        {MODES[mode]}")
+        print(f"ESP:    {esp.path} ({esp.partuuid})")
+        print("        " + ("Erase the partition and format it as FAT32" if args.format_esp
+                            else "Keep the filesystem and add EFI/ix"))
+        work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="xp.")))
+        root_mount = work / "root"
+        esp_mount = work / "esp"
+        root_mount.mkdir()
+        esp_mount.mkdir()
+        if mode == "keep":
+            verify_retained_root(root.path, root_mount, root_kind)
+        if esp_present:
+            check_boot_directory(esp_present)
+        elif not args.format_esp:
+            with mounted(esp.path, esp_mount, "vfat", "ro,nosuid,nodev,noexec"):
+                check_boot_directory(esp_mount)
+        if args.plan:
+            if mode == "luks-keep":
+                print("xp will verify the inner filesystem after unlocking.")
+            return
+        confirmation = f"ERASE {root.path}" if not mode.endswith("keep") else str(root.path)
+        if ask(f"Type {confirmation} to install, or press Enter to cancel: ") != confirmation:
+            print("Cancelled.")
+            return
+        if args.format_esp and ask(f"Type ERASE {esp.path} to format the ESP: ") != f"ERASE {esp.path}":
+            print("Cancelled.")
+            return
+
+        if "luks" in mode:
+            os.environ["XP_CRYPT_INITRD"] = str(crypt_image(source, work))
+        root.confirm_identity()
+        esp.confirm_identity()
+        root.require_writable()
+        esp.require_writable()
+        require_inactive(root.path, root.sys, root.rdev)
+        if boot_esp(esp) != esp_present:
+            raise InstallError("The ESP mount changed during confirmation")
+        if esp_present:
+            whole_mount(esp_present)
+            check_boot_directory(esp_present)
+        else:
+            require_inactive(esp.path, esp.sys, esp.rdev)
+        actual_esp = esp_present
+        if not args.format_esp:
+            actual_esp = actual_esp or stack.enter_context(
+                mounted(esp.path, esp_mount, "vfat", "rw,nosuid,nodev,noexec"))
+            check_boot_directory(actual_esp)
+        device, luks = stack.enter_context(open_root(root, mode, args.password_fd))
+        if mode.endswith("keep"):
+            filesystem = probe(device).get("TYPE")
+            if filesystem not in FILESYSTEMS:
+                raise InstallError("Use ext4 or Btrfs inside the root partition")
+            verify_retained_root(device, root_mount, filesystem)
+        if args.format_esp:
+            run("wipefs", "--all", "--lock=no", "--", str(esp.path))
+            run("mkfs.fat", "-F", "32", "-n", "IXEFI", str(esp.path))
+            actual_esp = stack.enter_context(mounted(esp.path, esp_mount, "vfat", "rw,nosuid,nodev,noexec"))
+            check_boot_directory(actual_esp)
+        if not mode.endswith("keep"):
+            format_root(device, mode.rsplit("-", 1)[-1])
+        tags = probe(device)
+        filesystem = tags.get("TYPE")
+        if filesystem not in FILESYSTEMS:
+            raise InstallError("Use ext4 or Btrfs inside the root partition")
+        uuid = require_guid(tags.get("UUID", ""), "root filesystem UUID")
+        stack.enter_context(mounted(device, root_mount, filesystem, mount_flags(filesystem, False)))
+        command = [str(PREFIX / "libexec/xp-deploy"), str(root_mount), str(actual_esp),
+                   str(source), filesystem, uuid]
+        if luks:
+            command.append(luks)
+        run(*command)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Install ix from a staged conveniences tree")
+    parser.add_argument("--source", default=os.environ.get("XP_SOURCE"))
+    parser.add_argument("--root")
+    parser.add_argument("--esp")
+    parser.add_argument("--mode", choices=MODES)
+    parser.add_argument("--password-fd", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--format-esp", action="store_true")
+    parser.add_argument("--plan", action="store_true", help="check the plan read-only")
+    args = parser.parse_args()
+    if os.geteuid():
+        raise InstallError("Run xp in the installer environment or as root")
+    if not args.source:
+        parser.error("pass --source or set XP_SOURCE to the staged ix tree")
+    check_source(args.source)
+    if not os.environ.get("XP_TUI_PARENT_NAMESPACE"):
+        if args.password_fd is not None:
+            os.set_inheritable(args.password_fd, True)
+        os.environ["XP_TUI_PARENT_NAMESPACE"] = os.readlink("/proc/self/ns/mnt")
+        os.execvp("unshare", ["unshare", "--mount", "--propagation", "private",
+                               sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+    if os.environ.pop("XP_TUI_PARENT_NAMESPACE") == os.readlink("/proc/self/ns/mnt"):
+        raise InstallError("Could not isolate installer mounts")
+    if args.password_fd is not None:
+        os.set_inheritable(args.password_fd, False)
+    if args.root and args.esp and args.mode:
+        install(args)
+    elif choose(args):
+        install(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (InstallError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"xp: {error}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        sys.exit(130)

@@ -1,0 +1,6 @@
+---
+type: job
+name: xpdeploy
+interface: python
+script: main.py
+noconfig: true

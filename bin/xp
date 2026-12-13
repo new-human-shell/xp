@@ -1,0 +1,40 @@
+#!/bin/sh
+set -eu
+
+script=$(realpath "$0")
+prefix=${script%/bin/xp}
+app=$prefix
+if [ -d "$prefix/lib/xp" ]; then app=$prefix/lib/xp; fi
+
+case ${1-} in
+    -h|--help)
+        printf '%s\n' 'xp [gui|calamares|tui] [IX_SOURCE]' 'xp minimal [plan|install ROOT ESP [IX_SOURCE]]'
+        exit 0 ;;
+    minimal) shift; exec "$app/bin/xp-minimal" "$@" ;;
+    plan|install) exec "$app/bin/xp-minimal" "$@" ;;
+    '')
+        if [ -x /bin/box ] && [ -s /etc/ix-ports ] && ! command -v cryptsetup >/dev/null; then
+            exec "$app/bin/xp-minimal"
+        fi
+        set -- tui ;;
+esac
+
+mode=$1
+shift
+[ "$#" -le 1 ] || { echo 'xp: expected at most one staged ix path' >&2; exit 2; }
+source=${1:-${XP_SOURCE:-}}
+if [ -z "$source" ]; then
+    if [ -r "$prefix/etc/ix-ports" ]; then source=$prefix
+    elif [ -r "$prefix/../ix/mnt/etc/ix-ports" ]; then source=$prefix/../ix/mnt
+    else echo 'xp: run make prepare or pass a staged ix tree' >&2; exit 1
+    fi
+fi
+source=$(realpath "$source")
+case $mode in
+    gui) exec "$app/libexec/xp-gui" --choose "$source" ;;
+    calamares) exec "$app/libexec/xp-gui" "$source" ;;
+    tui)
+        if [ "$(id -u)" -eq 0 ]; then exec "$app/bin/xp-tui" --source "$source"; fi
+        exec sudo -- "$app/bin/xp-tui" --source "$source" ;;
+    *) echo "xp: unknown interface $mode" >&2; exit 2 ;;
+esac

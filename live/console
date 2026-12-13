@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+hostname xp
+case " $(cat /proc/cmdline) " in
+    *' xp.mode=gui '*)
+        startx /usr/local/libexec/xp-live-desktop -- :0 vt1 -keeptty -nolisten tcp || :
+        ;;
+esac
+while :; do
+    /opt/xp/bin/xp tui "$XP_SOURCE" || :
+    printf 'Press Enter to open xp again, or type shell: '
+    IFS= read -r choice || exit 0
+    if [ "$choice" = shell ]; then /bin/sh -i; fi
+done

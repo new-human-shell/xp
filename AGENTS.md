@@ -1,0 +1,13 @@
+# cp
+
+The repository is `new-human-shell/cp` on `master`. The installer is `xp` (χρ).
+An ix checkout supplies the installed root tree via `make conveniences`.
+`make iso` wraps that tree in a Debian live environment with upstream Calamares
+for partitioning and the same `xp-tui` command available on a running Linux host.
+Keep live-system packages outside the ix payload.
+
+Calamares and the TUI call `libexec/xp-deploy` with mounted root and ESP paths.
+Keep decisions about partitioning, formatting and unlocking in the caller.
+An erase needs explicit confirmation. Reusing a LUKS container keeps its header
+and keyslots. The encrypted ix root opens as `/dev/mapper/ix-root` via a small
+initramfs before `/init`. Use disposable GPT images for disk and boot tests.

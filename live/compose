@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+
+source=/input/ix
+repo=/input/cp
+root=/live-root
+image=/image
+mkdir -p "$root/opt/ix/boot" "$root/opt/xp" "$image/boot/grub" "$image/live" \
+    "$root/usr/local/libexec" "$root/etc/systemd/system"
+for dir in bin etc include lib nix src usr; do cp -a "$source/$dir" "$root/opt/ix/"; done
+cp -a "$source/init" "$root/opt/ix/"
+cp -a "$source/boot/linux" "$source/boot/cmdline" "$root/opt/ix/boot/"
+cp -a "$repo/bin" "$repo/libexec" "$repo/gui" "$root/opt/xp/"
+chroot "$root" /opt/xp/libexec/xp-mkcrypt-initrd /opt/ix /opt/ix/lib/ix/crypt-initrd
+install -m 755 "$repo/live/console" "$root/usr/local/libexec/xp-live-console"
+install -m 755 "$repo/live/desktop" "$root/usr/local/libexec/xp-live-desktop"
+install -m 644 "$repo/live/xp-live@.service" "$root/etc/systemd/system/"
+ln -s /opt/xp/bin/xp "$root/usr/local/bin/xp"
+ln -s /etc/machine-id "$root/var/lib/dbus/machine-id" 2>/dev/null || :
+: > "$root/etc/machine-id"
+rm -f "$root/etc/hostname"
+rm -rf "$root/var/log/journal" "$root/var/lib/systemd/random-seed"
+install -m 644 "$repo/live/grub.cfg" "$image/boot/grub/grub.cfg"
+
+set -- "$root"/boot/vmlinuz-*
+[ "$#" -eq 1 ] && [ -f "$1" ] || { echo 'xp: expected one live kernel' >&2; exit 1; }
+kernel=${1##*/vmlinuz-}
+mv "$root/boot/vmlinuz-$kernel" "$image/live/vmlinuz"
+mv "$root/boot/initrd.img-$kernel" "$image/live/initrd.img"
+
+mksquashfs "$root" "$image/live/filesystem.squashfs" -noappend -comp zstd \
+    -Xcompression-level 5 -processors "${XP_JOBS:-4}"
+output=$(mktemp /out/.xp.XXXXXX)
+trap 'rm -f "$output"' EXIT
+grub-mkrescue -o "$output" "$image"
+chown "$XP_UID:$XP_GID" "$output"
+chmod 644 "$output"
+mv -T "$output" /out/xp.iso
