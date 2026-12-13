@@ -28,7 +28,7 @@ iso: image prepare
 	    trap 'rmdir "$$out" 2>/dev/null || :' EXIT; \
 	    $(DOCKER) run --rm --network none \
 	        --mount "type=bind,src=$$(realpath "$(XP_SOURCE)"),dst=/input/ix,readonly" \
-	        --mount "type=bind,src=$(CURDIR),dst=/input/cp,readonly" \
+	        --mount "type=bind,src=$(CURDIR),dst=/input/xp,readonly" \
 	        --mount "type=bind,src=$$(realpath "$$out"),dst=/out" \
 	        -e "XP_UID=$$(id -u)" -e "XP_GID=$$(id -g)" -e "XP_JOBS=$(XP_JOBS)" "$(IMAGE)"; \
 	    mv -T "$$out/xp.iso" "$(ISO)"; \

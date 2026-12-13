@@ -2,7 +2,7 @@
 set -eu
 
 source=/input/ix
-repo=/input/cp
+repo=/input/xp
 root=/live-root
 image=/image
 mkdir -p "$root/opt/ix/boot" "$root/opt/xp" "$image/boot/grub" "$image/live" \

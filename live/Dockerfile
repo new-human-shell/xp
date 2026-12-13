@@ -15,4 +15,4 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 COPY --from=live / /live-root/
 WORKDIR /
-ENTRYPOINT ["/bin/sh", "/input/cp/live/compose"]
+ENTRYPOINT ["/bin/sh", "/input/xp/live/compose"]

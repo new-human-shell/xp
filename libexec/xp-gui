@@ -38,6 +38,7 @@ if [ -z "$mode" ]; then
         printf '%s\n' 'xp: install Calamares or set XP_CALAMARES to its executable path.' >&2
         exit 1
     fi
+    calamares=$(realpath -e -- "$calamares")
 fi
 
 if [ "$(id -u)" != 0 ]; then

@@ -1,6 +1,6 @@
-# cp
+# xp
 
-The repository is `new-human-shell/cp` on `master`. The installer is `xp` (χρ).
+The repository is `new-human-shell/xp` on `master`. The installer is `xp` (χρ).
 An ix checkout supplies the installed root tree via `make conveniences`.
 `make iso` wraps that tree in a Debian live environment with upstream Calamares
 for partitioning and the same `xp-tui` command available on a running Linux host.

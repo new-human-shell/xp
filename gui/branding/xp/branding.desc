@@ -13,7 +13,7 @@ strings:
     shortVersionedName: ix
     bootloaderEntryName: ix
     productUrl: https://github.com/new-human-shell/ix
-    supportUrl: https://github.com/new-human-shell/cp/issues
+    supportUrl: https://github.com/new-human-shell/xp/issues
 
 style:
     SidebarBackground: "#29313b"

@@ -16,7 +16,7 @@ def mounted_devices():
             namespace = (process / "ns/mnt").stat().st_ino
             if namespace in namespaces:
                 continue
-            entries = (process / "mountinfo").read_text().splitlines()
+            entries = (process / "mountinfo").read_text(errors="surrogateescape").splitlines()
         except OSError:
             continue
         namespaces.add(namespace)
@@ -34,7 +34,8 @@ def mounted_devices():
 
 def device_tree():
     output = subprocess.check_output(
-        ["lsblk", "--json", "--paths", "--tree", "--output", "NAME,TYPE,MAJ:MIN,MOUNTPOINTS"],
+        ["lsblk", "--json", "--bytes", "--paths", "--tree", "--output",
+         "NAME,TYPE,SIZE,MAJ:MIN,MOUNTPOINTS"],
         text=True,
     )
     return json.loads(output)["blockdevices"]
@@ -58,10 +59,14 @@ def is_idle(disk, active):
     return True
 
 
+def serial(device):
+    return (Path("/sys/dev/block") / device / "diskseq").read_text().strip()
+
+
 def prepare(command):
     active = mounted_devices()
     tree = device_tree()
-    available = [disk for disk in tree if disk["type"] in {"disk", "loop"}
+    available = [disk for disk in tree if disk["type"] == "disk" and disk["size"] > 0
                  and is_idle(disk, active)]
     visible = {entry["maj:min"] for disk in available for entry in nodes(disk)}
 
@@ -76,16 +81,20 @@ def prepare(command):
         if dev.exists() and stat.S_ISBLK(dev.stat().st_mode):
             subprocess.run(["mount", "--bind", "/dev/null", str(dev)], check=True)
 
-    os.environ["XP_CALAMARES_DEVICES"] = ",".join(disk["maj:min"] for disk in available)
+    os.environ["XP_CALAMARES_DEVICES"] = json.dumps(
+        {disk["maj:min"]: serial(disk["maj:min"]) for disk in available}
+    )
     os.execv(command[0], command)
 
 
 def verify():
-    ids = set(filter(None, os.environ.get("XP_CALAMARES_DEVICES", "").split(",")))
+    snapshot = json.loads(os.environ.get("XP_CALAMARES_DEVICES", "{}"))
     active = mounted_devices()
     disks = {disk["maj:min"]: disk for disk in device_tree()}
-    if not ids or any(device not in disks or not is_idle(disks[device], active)
-                      for device in ids):
+    if not snapshot or any(
+        device not in disks or serial(device) != sequence or not is_idle(disks[device], active)
+        for device, sequence in snapshot.items()
+    ):
         sys.exit("An installable disk became active. Close the installer and reopen it.")
 
 
