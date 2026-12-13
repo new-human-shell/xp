@@ -39,6 +39,7 @@ graphical mode uses Calamares and Zenity. On NixOS the launcher can obtain
 Calamares through the configured nixpkgs registry. `make prepare` stages the
 full ix tree on its own. You can pass a prepared tree to `bin/xp gui` or
 `bin/xp tui` to open the installer without rebuilding or making an ISO.
+Set `XP_SOURCE` to a prepared tree for the same behavior in Make targets.
 
 The text installer can open `cfdisk`, install onto a selected partition, or
 reformat a selected partition after you type its exact erase confirmation.
