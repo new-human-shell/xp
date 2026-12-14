@@ -1,0 +1,107 @@
+#!/bin/sh
+set -eu
+export LC_ALL=C
+
+warn() { printf 'xp: %s\n' "$*" >&2; }
+die() { warn "$*"; exit 1; }
+
+write_entry() (
+    entries=$esp/loader/entries
+    entry=$entries/ix.conf
+    mkdir -p "$entries" || exit 1
+    draft=$(mktemp "$entries/.ix.XXXXXX") || exit 1
+    trap 'rm -f "$draft"' EXIT
+    printf 'title ix\nefi %s\n' "$loader" > "$draft" || exit 1
+    mv -nT "$draft" "$entry" || exit 1
+    if [ -e "$draft" ] && ! cmp -s "$draft" "$entry"; then
+        die "$entry already contains a different entry"
+    fi
+    printf 'systemd-boot entry: %s\n' "$entry"
+)
+
+find_boot_option() {
+    printf '%s\n' "$firmware" | awk -v uuid="$uuid" '
+        /^Boot[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]][* ] / {
+            path = tolower($NF)
+            if (sub(/\/file\(/, "/", path)) sub(/\)$/, "", path)
+            loader = ")/\\efi\\ix\\ix.efi"
+            if (index(path, ",gpt," uuid ",") && substr(path, length(path) - length(loader) + 1) == loader) {
+                print substr($0, 5, 4) (substr($0, 9, 1) == "*" ? "*" : "")
+                exit
+            }
+        }
+    '
+}
+
+register_firmware() (
+    device=/dev/$(sed -n 's/^DEVNAME=//p' "$partition/uevent")
+    disk=/dev/$(sed -n 's/^DEVNAME=//p' "${partition%/*}/uevent")
+    number=$(cat "$partition/partition") || exit 1
+    type=$(blkid -p -s PART_ENTRY_TYPE -o value "$device") || exit 1
+    [ "$type" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ] || die "$device is not a GPT EFI System Partition"
+    uuid=$(blkid -p -s PART_ENTRY_UUID -o value "$device") || exit 1
+
+    # Serialize xp's firmware updates, including installs to different ESPs.
+    flock -x 9 || exit 1
+    firmware=$(efibootmgr -v) || exit 1
+    option=$(find_boot_option)
+    if [ -z "$option" ]; then
+        efibootmgr --quiet --create-only --disk "$disk" --part "$number" \
+            --label ix --loader '\EFI\ix\ix.efi' || exit 1
+        firmware=$(efibootmgr -v) || exit 1
+        option=$(find_boot_option)
+        [ -n "$option" ] || die 'Could not read back the ix firmware entry'
+    fi
+    id=${option%\*}
+    case $option in
+        *\*) ;;
+        *) efibootmgr --quiet --bootnum "$id" --active || exit 1 ;;
+    esac
+    order=$(printf '%s\n' "$firmware" | sed -n 's/^BootOrder: *//p')
+    if [ -z "$order" ] && [ -e /sys/firmware/efi/efivars/BootOrder-8be4df61-93ca-11d2-aa0d-00e098032b8c ]; then
+        die 'Could not read the existing UEFI boot order'
+    fi
+    case ,$order, in
+        *,$id,*) ;;
+        *) efibootmgr --quiet --bootorder "${order:+$order,}$id" || exit 1 ;;
+    esac
+    printf 'UEFI firmware entry: ix (Boot%s)\n' "$id"
+) 9< /sys/firmware/efi/efivars
+
+[ "$#" -eq 1 ] || die 'usage: xp boot ESP_MOUNT'
+[ "$(id -u)" -eq 0 ] || die 'Run xp boot as root'
+esp=$(realpath -e -- "$1") || exit 1
+loader=/EFI/ix/ix.efi
+device=$(XP_ESP_MOUNT="$esp" awk '
+    {
+        path = $5
+        gsub(/\\040/, " ", path)
+        gsub(/\\011/, "\t", path)
+        gsub(/\\012/, "\n", path)
+        gsub(/\\134/, sprintf("%c", 92), path)
+        if (path == ENVIRON["XP_ESP_MOUNT"]) {
+            count++
+            split($0, info, " - ")
+            if ($4 == "/" && $6 ~ /^rw(,|$)/ && info[2] ~ /^vfat /) device = $3
+        } else if (index(path, ENVIRON["XP_ESP_MOUNT"] "/") == 1) nested = 1
+    }
+    END { if (count == 1 && !nested && device != "") print device; else exit 1 }
+' /proc/self/mountinfo) || die "Expected a mounted, writable EFI partition at $esp"
+partition=$(readlink -f "/sys/dev/block/$device") || exit 1
+[ -f "$partition/partition" ] || die "Expected a block partition at $esp"
+[ -s "$esp$loader" ] && [ -s "$esp/EFI/ix/limine.conf" ] && [ -s "$esp/EFI/ix/linux" ] ||
+    die "Missing ix boot files in $esp/EFI/ix"
+
+result=0
+write_entry || result=1
+sync
+case $partition in
+    /sys/devices/virtual/*) ;;
+    *)
+        if [ -d /sys/firmware/efi/efivars ] && command -v efibootmgr >/dev/null; then
+            register_firmware || { warn 'Could not register ix with UEFI firmware'; result=1; }
+        else
+            warn 'UEFI firmware registration requires EFI variables and efibootmgr'
+        fi ;;
+esac
+exit "$result"

@@ -72,6 +72,8 @@ def run():
         result = subprocess.run(command, capture_output=True, text=True, check=False)
     except (OSError, subprocess.CalledProcessError, KeyError) as error:
         return ("Could not prepare the ix installation", str(error))
+    if result.returncode == 2:
+        return ("ix boot registration needs attention", result.stderr.strip())
     if result.returncode:
         return ("ix installation failed", (result.stderr or result.stdout).strip())
     return None

@@ -130,7 +130,7 @@ def install(source, only_luks):
                 progress.communicate(b"100\n")
     show_result(result)
     dialog("--info", "--no-markup", "--text",
-           "ix is installed. Boot EFI/ix/ix.efi from the selected EFI System Partition.")
+           "ix is installed. Choose ix from the boot menu.")
 
 
 if __name__ == "__main__":

@@ -8,8 +8,10 @@ if [ -d "$prefix/lib/xp" ]; then app=$prefix/lib/xp; fi
 
 case ${1-} in
     -h|--help)
-        printf '%s\n' 'xp [gui|calamares|tui] [IX_SOURCE]' 'xp minimal [plan|install ROOT ESP [IX_SOURCE]]'
+        printf '%s\n' 'xp [gui|calamares|tui] [IX_SOURCE]' \
+            'xp minimal [plan|install ROOT ESP [IX_SOURCE]]' 'xp boot ESP_MOUNT'
         exit 0 ;;
+    boot) shift; exec "$app/libexec/xp-boot" "$@" ;;
     minimal) shift; exec "$app/bin/xp-minimal" "$@" ;;
     plan|install) exec "$app/bin/xp-minimal" "$@" ;;
     '')

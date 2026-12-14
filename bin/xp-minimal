@@ -272,6 +272,7 @@ write_boot() {
 case ${1-} in -h|--help) usage; exit 0 ;; esac
 [ "$(id -u)" = 0 ] || die 'run as root to inspect partitions and mount filesystems'
 [ "$(uname -m)" = x86_64 ] || die 'this build installs x86-64 UEFI ix'
+script=$(realpath -e "$0") || die 'cannot locate xp'
 namespace=$(readlink /proc/self/ns/mnt) || die 'cannot identify the mount namespace'
 if [ -n "${XP_PARENT_MOUNT_NS-}" ]; then
     [ "$namespace" != "$XP_PARENT_MOUNT_NS" ] || die 'cannot unshare the mount namespace'
@@ -280,7 +281,6 @@ if [ -n "${XP_PARENT_MOUNT_NS-}" ]; then
     mount -o rslave none / 2>/dev/null || mount -t xp -o rslave none / || die 'cannot isolate installer mounts'
     unset XP_PARENT_MOUNT_NS
 else
-    script=$(realpath -e "$0") || die 'cannot locate xp'
     export XP_PARENT_MOUNT_NS=$namespace
     exec unshare -m /bin/sh "$script" "$@"
 fi
@@ -402,6 +402,7 @@ if [ "$root_type" = btrfs ]; then
 fi
 copy_root
 assert_devices
+esp_contents=$(find "$esp_path" -mindepth 1 -maxdepth 1 -print -quit)
 write_boot
 empty_boot_path
 root_started=1
@@ -425,9 +426,23 @@ for file in linux limine.conf ix.efi; do
 done
 rmdir "$esp_stage"
 esp_stage=
+if [ -z "$esp_contents" ]; then
+    esp_stage=$(mktemp -d "$esp_path/EFI/.xp-fallback.XXXXXX")
+    cp "$boot_path/ix.efi" "$esp_stage/BOOTX64.EFI"
+    cp "$boot_path/limine.conf" "$esp_stage/limine.conf"
+    mv -nT "$esp_stage" "$esp_path/EFI/BOOT" || die 'cannot publish the fallback loader'
+    [ ! -e "$esp_stage" ] || die 'a fallback boot destination appeared during installation'
+    esp_stage=
+fi
 sync
+boot_ready=1
+"${script%/bin/xp-minimal}/libexec/xp-boot" "$esp_path" || boot_ready=0
 if [ "$esp_mounted" = 1 ]; then umount "$esp_path"; esp_mounted=0; fi
 umount "$root_path"
 root_mounted=0
 root_started=0
-printf '%s\n' 'ix installed. In your UEFI boot menu, choose EFI/ix/ix.efi on the ESP.'
+printf '%s\n' 'ix installed.'
+if [ "$boot_ready" = 0 ]; then
+    printf 'xp: Boot registration needs attention. Run xp boot with the mounted path of %s.\n' "$esp" >&2
+    exit 1
+fi

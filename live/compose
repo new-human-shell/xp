@@ -11,6 +11,10 @@ for dir in bin etc include lib nix src usr; do cp -a "$source/$dir" "$root/opt/i
 cp -a "$source/init" "$root/opt/ix/"
 cp -a "$source/boot/linux" "$source/boot/cmdline" "$root/opt/ix/boot/"
 cp -a "$repo/bin" "$repo/libexec" "$repo/gui" "$root/opt/xp/"
+rm -rf "$root/opt/ix/lib/xp"
+mkdir "$root/opt/ix/lib/xp"
+cp -a "$root/opt/xp/." "$root/opt/ix/lib/xp/"
+install -m 755 "$repo/bin/xp" "$root/opt/ix/bin/xp"
 chroot "$root" /opt/xp/libexec/xp-mkcrypt-initrd /opt/ix /opt/ix/lib/ix/crypt-initrd
 install -m 755 "$repo/live/console" "$root/usr/local/libexec/xp-live-console"
 install -m 755 "$repo/live/desktop" "$root/usr/local/libexec/xp-live-desktop"
@@ -35,4 +39,4 @@ trap 'rm -f "$output"' EXIT
 grub-mkrescue -o "$output" "$image"
 chown "$XP_UID:$XP_GID" "$output"
 chmod 644 "$output"
-mv -T "$output" /out/xp.iso
+mv -T "$output" /out/ix.iso

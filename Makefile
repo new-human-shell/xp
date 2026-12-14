@@ -2,7 +2,7 @@ IX ?= $(if $(wildcard ../ix/logos),$(abspath ../ix),$(CURDIR)/build/ix)
 IX_URL ?= https://github.com/new-human-shell/ix.git
 IX_BRANCH ?= master
 XP_SOURCE ?= $(IX)/mnt
-ISO ?= $(CURDIR)/build/xp.iso
+ISO ?= $(CURDIR)/build/ix.iso
 IMAGE ?= xp-media-builder
 DOCKER ?= docker
 XP_JOBS ?= 4
@@ -13,7 +13,7 @@ endif
 
 .PHONY: help prepare gui tui image iso
 help:
-	@printf '%s\n' 'make iso      Build the graphical and text install media' \
+	@printf '%s\n' 'make iso      Build the graphical and text installer at build/ix.iso' \
 	    'make gui      Open the graphical installer on this system' \
 	    'make tui      Open the text installer on this system' \
 	    'make prepare  Stage all twelve ix packages using IX=../ix'
@@ -38,5 +38,5 @@ iso: image $(stage)
 	        --mount "type=bind,src=$(CURDIR),dst=/input/xp,readonly" \
 	        --mount "type=bind,src=$$(realpath "$$out"),dst=/out" \
 	        -e "XP_UID=$$(id -u)" -e "XP_GID=$$(id -g)" -e "XP_JOBS=$(XP_JOBS)" "$(IMAGE)"; \
-	    mv -T "$$out/xp.iso" "$(ISO)"; \
+	    mv -T "$$out/ix.iso" "$(ISO)"; \
 	    printf 'Built %s\n' "$(ISO)"

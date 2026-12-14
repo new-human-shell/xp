@@ -178,7 +178,12 @@ def deploy(root, esp, source, filesystem, uuid, luks_uuid=""):
                 print("xp: Install stopped after publishing started. Inspect both destinations.",
                       file=sys.stderr)
                 raise
-    print(r"ix installed. Boot \EFI\ix\ix.efi from the selected EFI System Partition.")
+    print("ix installed.", flush=True)
+    boot = Path(__file__).with_name("xp-boot")
+    if subprocess.run([boot, esp]).returncode:
+        print(f"xp: ix is installed on disk. To retry boot registration, mount the ESP "
+              f"({esp_partition.path}) and pass its mount path to xp boot.", file=sys.stderr)
+        return 2
 
 
 def main():
@@ -188,12 +193,12 @@ def main():
         return
     if len(args) not in {5, 6}:
         raise InstallError("usage: xp-deploy ROOT_MOUNT ESP_MOUNT SOURCE ROOT_FSTYPE ROOT_FS_UUID [LUKS_UUID]")
-    deploy(*args)
+    return deploy(*args)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (InstallError, OSError, subprocess.CalledProcessError, ValueError) as error:
         print(f"xp: {error}", file=sys.stderr)
         sys.exit(1)
