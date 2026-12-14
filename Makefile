@@ -1,6 +1,6 @@
 IX ?= $(if $(wildcard ../ix/logos),$(abspath ../ix),$(CURDIR)/build/ix)
 IX_URL ?= https://github.com/new-human-shell/ix.git
-IX_BRANCH ?= xp
+IX_BRANCH ?= master
 XP_SOURCE ?= $(IX)/mnt
 ISO ?= $(CURDIR)/build/xp.iso
 IMAGE ?= xp-media-builder

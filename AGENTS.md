@@ -5,6 +5,8 @@ An ix checkout supplies the installed root tree via `make conveniences`.
 `make iso` wraps that tree in a Debian live environment with upstream Calamares
 for partitioning and the same `xp-tui` command available on a running Linux host.
 Keep live-system packages outside the ix payload.
+Install the staged ix `etc/profile` with the system. Update shared defaults
+in the Root workspace's `etc/profile` before rebuilding the media.
 
 Calamares and the TUI call `libexec/xp-deploy` with mounted root and ESP paths.
 Keep decisions about partitioning, formatting and unlocking in the caller.

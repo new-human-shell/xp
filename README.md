@@ -12,7 +12,7 @@ ships on a Debian live environment. The installed packages come from ix's
 ## Build and boot the media
 
 Build with GNU Make and Docker on x86-64 Linux. The Makefile uses `../ix`
-when it exists, or fetches the ix `xp` branch into `build/ix`. You can pass
+when it exists, or fetches the ix `master` branch into `build/ix`. You can pass
 `IX=` to use another checkout with the `sys/xp` port and dm-crypt enabled.
 
 ```sh
