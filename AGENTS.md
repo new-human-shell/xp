@@ -8,6 +8,9 @@ on a running Linux host. Use the current xp checkout for the live and installed
 copies of xp. Keep live-system packages outside the ix payload.
 Install the staged ix `etc/profile` with the system. Update shared defaults
 in the Root workspace's `etc/profile` before rebuilding the media.
+Keep the dark circular `ιχ` artwork in `gui/branding/xp/ix.svg`. Calamares
+uses it for the window and sidebar, and Home Manager links to the same file
+for the Cinnamon preview launcher.
 
 Calamares and the TUI call `libexec/xp-deploy` with mounted root and ESP paths.
 Keep decisions about partitioning, formatting and unlocking in the caller.

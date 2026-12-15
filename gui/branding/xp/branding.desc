@@ -23,4 +23,6 @@ style:
 
 slideshow: []
 
-images: {}
+images:
+    productIcon: ix.svg
+    productLogo: ix.svg
