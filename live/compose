@@ -6,7 +6,7 @@ repo=/input/xp
 root=/live-root
 image=/image
 mkdir -p "$root/opt/ix/boot" "$root/opt/xp" "$image/boot/grub" "$image/live" \
-    "$root/usr/local/libexec" "$root/etc/systemd/system"
+    "$root/usr/local/libexec" "$root/etc/systemd/system" "$root/etc/network"
 for dir in bin etc include lib nix src usr; do cp -a "$source/$dir" "$root/opt/ix/"; done
 cp -a "$source/init" "$root/opt/ix/"
 cp -a "$source/boot/linux" "$source/boot/cmdline" "$root/opt/ix/boot/"

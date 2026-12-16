@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 
+sys.dont_write_bytecode = True
+from xp_efi import default_esp
 from xp_storage import ESP_TYPE, InstallError, Partition, printable, probe
 
 
@@ -40,6 +42,7 @@ def dialog(*args, raw=False):
 
 
 def partition_rows(select):
+    shared = default_esp()
     for entry in sorted(Path("/sys/class/block").glob("*")):
         path = Path("/dev") / entry.name
         if not (entry / "partition").exists() or not path.is_block_device():
@@ -52,16 +55,42 @@ def partition_rows(select):
             except InstallError:
                 continue
             label = printable(info.get("LABEL", info.get("PART_ENTRY_NAME", "")))
-            yield str(partition.path), kind or "unformatted", label
+            if partition.partuuid == shared:
+                label = f"{label} [default EFI loader]"
+            size = int(partition.size) * 512 / (1 << 30)
+            yield str(partition.path), f"{size:.2f} GiB", kind or "unformatted", label
 
 
-def choose_partition(text, select):
-    rows = list(partition_rows(select))
+def choose_row(text, rows):
     if not rows:
         raise InstallError("No eligible partitions were found")
     return dialog("--list", "--width=680", "--height=340", "--text", text,
-                  "--column=Device", "--column=Filesystem", "--column=Label",
+                  "--column=Device", "--column=Size", "--column=Filesystem", "--column=Label",
                   *(field for row in rows for field in row))
+
+
+def choose_partition(text, select):
+    return choose_row(text, list(partition_rows(select)))
+
+
+def choose_data(root, esp):
+    rows = [row for row in partition_rows(
+        lambda info: info.get("TYPE") == "crypto_LUKS"
+        and info.get("PART_ENTRY_TYPE", "").lower() != ESP_TYPE
+    ) if row[0] not in (root, esp)]
+    while rows:
+        device = choose_row("Choose a LUKS data partition to unlock at boot, or continue.",
+                            [("Continue", "", "", ""), *rows])
+        if device == "Continue":
+            return
+        if not any(row[0] == device for row in rows):
+            raise Cancelled()
+        target = dialog("--entry", "--no-markup", "--text",
+                        f"Where should ix mount {device}? For example, /home/jason/Desktop")
+        if not target:
+            raise Cancelled()
+        yield device, target
+        rows = [row for row in rows if row[0] != device]
 
 
 def show_result(result):
@@ -93,6 +122,8 @@ def install(source, only_luks):
         dialog("--question", "--no-markup", "--text",
                f"{esp} needs FAT32. Format this EFI System Partition?")
         command.append("--format-esp")
+    for device, target in choose_data(root, esp):
+        command.extend(["--mount", device, target])
     plan = subprocess.run([*command, "--plan"], capture_output=True, text=True, check=False)
     show_result(plan)
     root_text = root if mode.endswith("keep") else f"ERASE {root}"
@@ -128,9 +159,17 @@ def install(source, only_luks):
                                     text=True, pass_fds=open_descriptors, check=False)
             with contextlib.suppress(BrokenPipeError):
                 progress.communicate(b"100\n")
+    if result.returncode == 2:
+        dialog("--warning", "--no-markup", "--text",
+               "ix is installed. Boot registration needs attention.\n\n" + result.stderr.strip())
+        return
     show_result(result)
-    dialog("--info", "--no-markup", "--text",
-           "ix is installed. Choose ix from the boot menu.")
+    warnings = [line for line in result.stderr.splitlines() if line.startswith("xp:")]
+    if warnings:
+        dialog("--warning", "--no-markup", "--text", "ix is installed.\n\n" + "\n".join(warnings))
+    else:
+        dialog("--info", "--no-markup", "--text",
+               "ix is installed. Choose ix from the boot menu.")
 
 
 if __name__ == "__main__":

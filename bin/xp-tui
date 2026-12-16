@@ -12,9 +12,12 @@ from pathlib import Path
 PREFIX = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PREFIX / "libexec"))
 sys.dont_write_bytecode = True
+from xp_efi import default_esp  # noqa: E402
+from xp_mounts import selected_mounts  # noqa: E402
 from xp_storage import (  # noqa: E402
     ESP_TYPE, FILESYSTEMS, InstallError, Partition, block, block_mounts,
-    check_boot_directory, check_btrfs_device, check_empty, check_source, crypt_image, mount_flags, mounts,
+    check_boot_directory, check_btrfs_device, check_empty, check_source, crypt_image,
+    ensure_clean_kernel_mount, live_disks, mount_flags, mounts,
     printable, probe, require_guid, require_inactive, require_unique_partuuid, run,
     whole_mount,
 )
@@ -40,9 +43,12 @@ def ask(question):
 
 def list_partitions():
     print("Partitions visible to Linux:")
+    shared = default_esp()
+    media = live_disks()
     for entry in sorted(Path("/sys/class/block").iterdir()):
         device = Path("/dev") / entry.name
-        if not (entry / "partition").exists() or not device.is_block_device():
+        if (not (entry / "partition").exists() or not device.is_block_device()
+                or entry.resolve().parent in media):
             continue
         try:
             info = probe(device)
@@ -50,7 +56,10 @@ def list_partitions():
             info = {}
         filesystem = info.get("TYPE", "")
         label = printable(info.get("LABEL", info.get("PART_ENTRY_NAME", "")))
-        print(f"  {str(device):<22} {filesystem:<13} {label}")
+        size = int((entry / "size").read_text()) * 512 / (1 << 30)
+        if info.get("PART_ENTRY_UUID", "").lower() == shared:
+            label = f"{label} [default EFI loader]"
+        print(f"  {str(device):<22} {size:8.2f} GiB  {filesystem:<13} {label}")
 
 
 def editor():
@@ -76,8 +85,9 @@ def choose(args):
     print("Select a root partition and an EFI System Partition. Enter cancels.")
     while not args.root:
         list_partitions()
-        choice = ask("Root partition device, or type partition to open cfdisk: ")
-        if choice == "partition":
+        choice = ask("Root partition device: " if args.plan else
+                     "Root partition device, or type partition to open cfdisk: ")
+        if choice == "partition" and not args.plan:
             editor()
         elif choice:
             args.root = choice
@@ -110,6 +120,13 @@ def choose(args):
             if agree not in {"y", "yes"}:
                 return False
             args.format_esp = True
+    if not args.mount:
+        print("You can also keep existing LUKS data. ix will ask for its passphrase at boot.")
+        while device := ask("Existing LUKS data partition (Enter for none): "):
+            target = ask("Mount at (for example /home/jason/Desktop): ")
+            if not target:
+                return False
+            args.mount.append((device, target))
     return True
 
 
@@ -143,6 +160,26 @@ def check_tools(mode, format_esp):
 
 
 @contextlib.contextmanager
+def workspace():
+    # Never recurse into a mount point. A failed umount may leave the
+    # installed system or a shared ESP attached until this namespace exits.
+    work = Path(tempfile.mkdtemp(prefix="xp."))
+    try:
+        (work / "root").mkdir()
+        (work / "esp").mkdir()
+        yield work
+    finally:
+        try:
+            (work / "crypt-initrd").unlink(missing_ok=True)
+            for name in ("root", "esp"):
+                with contextlib.suppress(FileNotFoundError):
+                    (work / name).rmdir()
+            work.rmdir()
+        except OSError as error:
+            print(f"xp: left installer workspace {work}: {error}", file=sys.stderr)
+
+
+@contextlib.contextmanager
 def mounted(device, destination, filesystem, options):
     run("mount", "-t", filesystem, "-o", options, "--", str(device), str(destination))
     try:
@@ -171,23 +208,6 @@ def open_root(partition, mode, password_fd):
         yield Path(f"/dev/mapper/{name}"), uuid
     finally:
         run("cryptsetup", "close", name)
-
-
-def ensure_clean_kernel_mount(device, filesystem):
-    if filesystem == "ext4":
-        with device.open("rb") as disk:
-            disk.seek(1120)
-            flags = int.from_bytes(disk.read(4), "little")
-        if flags & 4:
-            raise InstallError(f"{device} needs ext4 journal recovery")
-    if filesystem == "btrfs":
-        with device.open("rb") as disk:
-            disk.seek(65536 + 96)
-            log_root = int.from_bytes(disk.read(8), "little")
-            disk.seek(65536 + 136)
-            count = int.from_bytes(disk.read(8), "little")
-        if count != 1 or log_root:
-            raise InstallError("Choose single-device Btrfs with a clean transaction log")
 
 
 def verify_retained_root(device, directory, filesystem):
@@ -227,6 +247,7 @@ def install(args):
         raise InstallError("The existing root must contain ext4 or Btrfs")
     if not args.format_esp and probe(esp.path).get("TYPE") != "vfat":
         raise InstallError("Choose a FAT EFI System Partition or explicitly format one")
+    data = selected_mounts(args.mount, root, esp)
     check_tools(mode, args.format_esp)
     with contextlib.ExitStack() as stack:
         for partition in (root, esp):
@@ -247,11 +268,11 @@ def install(args):
         print(f"ESP:    {esp.path} ({esp.partuuid})")
         print("        " + ("Erase the partition and format it as FAT32" if args.format_esp
                             else "Keep the filesystem and add EFI/ix"))
-        work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="xp.")))
+        for (device, _), volume in zip(args.mount, data):
+            print(f"Data:   Keep {device} (LUKS {volume.uuid}), mount at {volume.path} on boot")
+        work = stack.enter_context(workspace())
         root_mount = work / "root"
         esp_mount = work / "esp"
-        root_mount.mkdir()
-        esp_mount.mkdir()
         if mode == "keep":
             verify_retained_root(root.path, root_mount, root_kind)
         if esp_present:
@@ -271,10 +292,12 @@ def install(args):
             print("Cancelled.")
             return
 
-        if "luks" in mode:
+        if "luks" in mode or data:
             os.environ["XP_CRYPT_INITRD"] = str(crypt_image(source, work))
         root.confirm_identity()
         esp.confirm_identity()
+        if data != selected_mounts(args.mount, root, esp):
+            raise InstallError("A data volume changed during confirmation")
         root.require_writable()
         esp.require_writable()
         require_inactive(root.path, root.sys, root.rdev)
@@ -313,7 +336,11 @@ def install(args):
                    str(source), filesystem, uuid]
         if luks:
             command.append(luks)
-        run(*command)
+        for volume in data:
+            command.extend(["--mount", volume.uuid, volume.path])
+        # Preserve xp-deploy's distinct exit status for a completed install
+        # that needs boot registration repaired.
+        return subprocess.run(command).returncode
 
 
 def main():
@@ -322,6 +349,8 @@ def main():
     parser.add_argument("--root")
     parser.add_argument("--esp")
     parser.add_argument("--mode", choices=MODES)
+    parser.add_argument("--mount", nargs=2, action="append", default=[], metavar=("DEVICE", "PATH"),
+                        help="keep a LUKS data partition and unlock it at PATH on boot (repeatable)")
     parser.add_argument("--password-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--format-esp", action="store_true")
     parser.add_argument("--plan", action="store_true", help="check the plan read-only")
@@ -341,15 +370,13 @@ def main():
         raise InstallError("Could not isolate installer mounts")
     if args.password_fd is not None:
         os.set_inheritable(args.password_fd, False)
-    if args.root and args.esp and args.mode:
-        install(args)
-    elif choose(args):
-        install(args)
+    if (args.root and args.esp and args.mode) or choose(args):
+        return install(args)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (InstallError, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"xp: {error}", file=sys.stderr)
         sys.exit(1)

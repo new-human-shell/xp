@@ -1,5 +1,5 @@
 #!/bin/sh
-# Bundle ix's static Box and the installer host's cryptsetup in a newc archive.
+# Bundle ix's static shell and Box with the installer host's cryptsetup.
 set -eu
 
 die() { printf 'xp-mkcrypt-initrd: %s\n' "$*" >&2; exit 1; }
@@ -26,11 +26,12 @@ root=$work/root
 mkdir -p "$root/bin" "$root/lib" "$root/dev" "$root/proc" "$root/sys" \
     "$root/run/cryptsetup" "$root/newroot"
 cp "$source/bin/box" "$root/bin/box"
+cp -L "$source/bin/sh" "$root/bin/sh"
 cp "$here/xp-crypt-init" "$root/init"
 cp -L "$cryptsetup" "$root/bin/cryptsetup"
-chmod 0755 "$root/init" "$root/bin/box" "$root/bin/cryptsetup"
+chmod 0755 "$root/init" "$root/bin/sh" "$root/bin/box" "$root/bin/cryptsetup"
 
-for applet in sh cat grep ln mkdir mount reboot setsid sleep switch_root umount; do
+for applet in awk blkid cat grep ln mkdir mount realpath reboot setsid sleep switch_root umount; do
     ln -s box "$root/bin/$applet"
 done
 

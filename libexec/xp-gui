@@ -14,14 +14,14 @@ case ${1:-} in
 esac
 if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
 
-source=$(realpath -e -- "${1:-${XP_SOURCE:-/opt/xp/ix}}")
+source=$(realpath -e -- "${1:-${XP_SOURCE:-/opt/ix}}")
 deploy=$here/libexec/xp-deploy
 if [ "$mode" = --choose ]; then
     choice=$(zenity --list --title 'xp · Install ix' --width=510 --height=260 \
         --text 'Choose how to set up storage for ix.' \
         --column=Mode --hide-column=1 --print-column=1 --column=Installer \
-        calamares 'Partition and install with Calamares' \
-        guided 'Install on selected partitions, including existing LUKS') || exit 0
+        guided 'Use existing partitions and choose LUKS data mounts' \
+        calamares 'Partition an idle disk and install with Calamares') || exit 0
     case $choice in
         calamares) mode= ;;
         guided) mode=--guided ;;
@@ -48,7 +48,7 @@ if [ "$(id -u)" != 0 ]; then
 fi
 
 "$deploy" --check-source "$source"
-if [ ! -d /sys/firmware/efi ]; then
+if [ -z "$mode" ] && [ ! -d /sys/firmware/efi ]; then
     printf '%s\n' 'xp: boot the installer in UEFI mode.' >&2
     exit 1
 fi

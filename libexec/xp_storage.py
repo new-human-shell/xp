@@ -69,6 +69,8 @@ class Partition:
         path, sys, rdev = block(path)
         if not (sys / "partition").is_file():
             raise InstallError(f"{path} is not a partition")
+        if sys.parent in live_disks():
+            raise InstallError(f"{path} belongs to the mounted installation media")
         tags = properties((sys / "uevent").read_text())
         fs = probe(path)
         if fs.get("PART_ENTRY_SCHEME", "").lower() != "gpt":
@@ -126,6 +128,17 @@ def mounts():
                     fields[5], filesystem[0], decode_mount(filesystem[1]))
 
 
+def live_disks():
+    # A hybrid USB image exposes its own small ESP and GPT gap partitions.
+    # The live system may mount the whole disk or a partition on it.
+    disks = set()
+    for mount in mounts():
+        if mount.fstype == "iso9660" or mount.path == Path("/run/live/medium"):
+            device = (Path("/sys/dev/block") / mount.device).resolve()
+            disks.add(device.parent if (device / "partition").exists() else device)
+    return disks
+
+
 def block_mounts(device, rdev):
     number = f"{os.major(rdev)}:{os.minor(rdev)}"
     return [mount for mount in mounts()
@@ -165,6 +178,23 @@ def require_inactive(path, sys, rdev):
             raise InstallError(f"{path} has an active Btrfs filesystem")
 
 
+def ensure_clean_kernel_mount(device, filesystem):
+    if filesystem == "ext4":
+        with device.open("rb") as disk:
+            disk.seek(1120)
+            flags = int.from_bytes(disk.read(4), "little")
+        if flags & 4:
+            raise InstallError(f"{device} needs ext4 journal recovery")
+    if filesystem == "btrfs":
+        with device.open("rb") as disk:
+            disk.seek(65536 + 96)
+            log_root = int.from_bytes(disk.read(8), "little")
+            disk.seek(65536 + 136)
+            count = int.from_bytes(disk.read(8), "little")
+        if count != 1 or log_root:
+            raise InstallError("Choose single-device Btrfs with a clean transaction log")
+
+
 def check_btrfs_device(device, uuid):
     _, _, rdev = block(device)
     devices = Path("/sys/fs/btrfs") / uuid / "devices"
@@ -185,13 +215,16 @@ def check_source(source, encrypted=False):
             or not all(re.fullmatch(r"sys/[a-z0-9_-]+", port) for port in ports)
             or ports[-1] != "sys/xp"):
         raise InstallError(f"{source} is not a full conveniences build")
-    files = ["init", "boot/linux", "boot/cmdline", "lib/ix/BOOTX64.EFI"]
+    files = ["init", "bin/box", "etc/profile", "boot/linux", "boot/cmdline", "lib/ix/BOOTX64.EFI"]
     if encrypted:
         files.append("lib/ix/crypt-initrd")
     for name in files:
         path = source / name
         if not path.is_file() or path.is_symlink() or path.stat().st_size == 0:
             raise InstallError(f"Missing install source {path}")
+    shell = (source / "bin/sh").resolve(strict=True)
+    if not shell.is_relative_to(source) or not shell.is_file() or not os.access(shell, os.X_OK):
+        raise InstallError("The ix tree needs its own executable /bin/sh")
     if source == Path("/"):
         root = next(mount for mount in mounts() if mount.path == source)
         if root.fstype not in {"rootfs", "ramfs", "tmpfs"}:
@@ -205,12 +238,13 @@ def check_source(source, encrypted=False):
 
 def crypt_image(source, directory):
     supplied = os.environ.get("XP_CRYPT_INITRD")
-    image = Path(supplied) if supplied else source / "lib/ix/crypt-initrd"
-    if not supplied and not image.is_file():
-        image = directory / "crypt-initrd"
+    # Only the live service and a caller that just built the archive can vouch
+    # for its /init. A prepared tree may have an older, root-only initramfs.
+    image = Path(supplied) if supplied else directory / "crypt-initrd"
+    if not supplied:
         run(str(Path(__file__).with_name("xp-mkcrypt-initrd")), str(source), str(image))
     if not image.is_file() or image.stat().st_size == 0:
-        raise InstallError(f"No encrypted-root initramfs at {image}")
+        raise InstallError(f"No LUKS initramfs at {image}")
     return image.resolve()
 
 
@@ -233,6 +267,10 @@ def check_boot_directory(esp):
         raise InstallError("The ESP contains an unexpected EFI entry")
     if directory.exists() and any(child.name.casefold() == "ix" for child in directory.iterdir()):
         raise InstallError("EFI/ix already exists on the ESP")
+    entry = esp / "loader/entries/ix.conf"
+    if entry.exists() and (not entry.is_file() or entry.stat().st_size > 1024
+                           or entry.read_bytes() != b"title ix\nefi /EFI/ix/ix.efi\n"):
+        raise InstallError(f"{entry} already contains a different entry")
 
 
 def mount_flags(filesystem, read_only):

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import argparse
 import os
 import re
 import shutil
@@ -8,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+from xp_mounts import data_mounts
 from xp_storage import (
     ESP_TYPE, FILESYSTEMS, InstallError, Partition, block, check_boot_directory,
     check_btrfs_device, check_empty, check_source, crypt_image, mounts, probe,
@@ -45,7 +47,8 @@ def copy_payload(source, staging):
              "boot/linux", "boot/cmdline")
     archive = subprocess.Popen(
         ["tar", "-C", source, "--owner=0", "--group=0", "--one-file-system",
-         "--exclude=src/ix/mnt", "--exclude=src/ix/src/*/*/src", "-cf", "-", *names],
+         "--exclude=src/ix/mnt", "--exclude=src/ix/src/*/*/src",
+         "--exclude=lib/xp", "--exclude=bin/xp", "-cf", "-", *names],
         stdout=subprocess.PIPE,
     )
     try:
@@ -56,6 +59,12 @@ def copy_payload(source, staging):
         status = archive.wait()
     if status:
         raise InstallError("Could not read the complete ix source")
+    # The staged sys/xp port may predate the installer on the host or media.
+    app = Path(__file__).resolve().parents[1]
+    for name in ("bin", "libexec", "gui"):
+        shutil.copytree(app / name, staging / "lib/xp" / name,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy2(app / "bin/xp", staging / "bin/xp")
     for name, mode in (("dev", 0o755), ("proc", 0o755), ("sys", 0o755),
                        ("root", 0o700), ("tmp", 0o1777)):
         directory = staging / name
@@ -63,16 +72,22 @@ def copy_payload(source, staging):
         directory.chmod(mode)
 
 
-def write_tables(staging, filesystem, uuid, esp_uuid, luks_uuid, subvolume):
+def write_tables(staging, filesystem, uuid, esp_uuid, luks_uuid, subvolume, data):
     root_options = "defaults" + ("," + subvolume if subvolume else "")
-    esp_entry = f"UUID={esp_uuid} /boot/efi vfat noauto,umask=0077 0 0\n"
+    filesystems = [f"UUID={uuid} / {filesystem} {root_options} 0 0\n",
+                   f"UUID={esp_uuid} /boot vfat noauto,umask=0077 0 0\n"]
+    encrypted = [f"ix-root UUID={luks_uuid} none luks\n"] if luks_uuid else []
+    for volume in data:
+        (staging / volume.path.lstrip("/")).mkdir(parents=True, exist_ok=True)
+        encrypted.append(f"{volume.name} UUID={volume.uuid} none luks\n")
+        filesystems.append(f"/dev/mapper/{volume.name} {volume.fstab_path} auto nodev,nosuid 0 0\n")
     fstab = staging / "etc/fstab"
     crypttab = staging / "etc/crypttab"
     fstab.unlink(missing_ok=True)
     crypttab.unlink(missing_ok=True)
-    fstab.write_text(f"UUID={uuid} / {filesystem} {root_options} 0 0\n" + esp_entry)
-    if luks_uuid:
-        crypttab.write_text(f"ix-root UUID={luks_uuid} none luks\n")
+    fstab.write_text("".join(filesystems))
+    if encrypted:
+        crypttab.write_text("".join(encrypted))
 
 
 def write_boot(source, boot, cmdline, initrd):
@@ -95,7 +110,7 @@ def move_new(source, destination):
         raise InstallError(f"Destination appeared during installation: {destination}")
 
 
-def deploy(root, esp, source, filesystem, uuid, luks_uuid=""):
+def deploy(root, esp, source, filesystem, uuid, luks_uuid="", mount=()):
     if os.geteuid():
         raise InstallError("Run the installer as root")
     root = Path(root).resolve(strict=True)
@@ -108,6 +123,7 @@ def deploy(root, esp, source, filesystem, uuid, luks_uuid=""):
     uuid = require_guid(uuid, "root filesystem UUID")
     if luks_uuid:
         luks_uuid = require_guid(luks_uuid, "LUKS UUID")
+    data = data_mounts(mount, luks_uuid)
     root_mount = whole_mount(root)
     esp_mount = whole_mount(esp)
     if root_mount.fstype != filesystem or esp_mount.fstype != "vfat" or esp_mount.fsroot != "/":
@@ -142,9 +158,9 @@ def deploy(root, esp, source, filesystem, uuid, luks_uuid=""):
         staging = Path(path)
         with tempfile.TemporaryDirectory(prefix=".xp.", dir=efi) as boot_path:
             boot = Path(boot_path)
-            initrd = crypt_image(source, staging) if luks_uuid else None
+            initrd = crypt_image(source, staging) if luks_uuid or data else None
             copy_payload(source, staging)
-            write_tables(staging, filesystem, uuid, esp_uuid, luks_uuid, subvolume)
+            write_tables(staging, filesystem, uuid, esp_uuid, luks_uuid, subvolume, data)
             write_boot(staging, boot, cmdline, initrd)
             if initrd == staging / "crypt-initrd":
                 initrd.unlink()
@@ -159,8 +175,6 @@ def deploy(root, esp, source, filesystem, uuid, luks_uuid=""):
                     if path.name != "boot":
                         move_new(path, root / path.name)
                 (root / "boot").mkdir(exist_ok=True)
-                if nested_esp is None:
-                    (root / "boot/efi").mkdir()
                 for path in (staging / "boot").iterdir():
                     move_new(path, root / "boot" / path.name)
                 os.sync()
@@ -191,9 +205,15 @@ def main():
     if args[:1] == ["--check-source"] and len(args) in {2, 3}:
         check_source(args[1], args[2:] == ["--encrypted"])
         return
-    if len(args) not in {5, 6}:
-        raise InstallError("usage: xp-deploy ROOT_MOUNT ESP_MOUNT SOURCE ROOT_FSTYPE ROOT_FS_UUID [LUKS_UUID]")
-    return deploy(*args)
+    parser = argparse.ArgumentParser(description="Deploy the staged ix tree to mounted filesystems")
+    parser.add_argument("root", metavar="ROOT_MOUNT")
+    parser.add_argument("esp", metavar="ESP_MOUNT")
+    parser.add_argument("source")
+    parser.add_argument("filesystem")
+    parser.add_argument("uuid", metavar="ROOT_FS_UUID")
+    parser.add_argument("luks_uuid", nargs="?", default="")
+    parser.add_argument("--mount", nargs=2, action="append", default=[], metavar=("LUKS_UUID", "PATH"))
+    return deploy(**vars(parser.parse_args(args)))
 
 
 if __name__ == "__main__":

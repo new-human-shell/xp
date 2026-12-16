@@ -7,6 +7,7 @@ Conflicts=getty@%i.service serial-getty@%i.service
 [Service]
 Type=simple
 Environment=XP_SOURCE=/opt/ix
+Environment=XP_CRYPT_INITRD=/opt/ix/lib/ix/crypt-initrd
 Environment=TERM=linux
 ExecStart=/usr/local/libexec/xp-live-console
 StandardInput=tty-force

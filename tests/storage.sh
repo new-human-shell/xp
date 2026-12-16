@@ -8,10 +8,12 @@ set -eu
 source=$(realpath -e "$1")
 here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 scratch=$(mktemp -d)
-loop= mapper=
-mkdir "$scratch/mount"
+loop= mapper= data_mapper=
+mkdir "$scratch/mount" "$scratch/data"
 cleanup() {
     mountpoint -q "$scratch/mount" && umount "$scratch/mount"
+    mountpoint -q "$scratch/data" && umount "$scratch/data"
+    [ -z "$data_mapper" ] || cryptsetup close "$data_mapper"
     [ -z "$mapper" ] || cryptsetup close "$mapper"
     [ -z "$loop" ] || losetup -d "$loop"
     rm -rf "$scratch"
@@ -24,10 +26,12 @@ fresh_disk() {
     loop=
     rm -f "$scratch/disk"
     truncate -s 2G "$scratch/disk"
-    printf '%s\n' 'label: gpt' 'size=128M,type=U' 'type=L' | sfdisk --quiet "$scratch/disk"
+    printf '%s\n' 'label: gpt' 'size=128M,type=U' 'size=1536M,type=L' 'type=L' |
+        sfdisk --quiet "$scratch/disk"
     loop=$(losetup --find --partscan --show "$scratch/disk")
     root=${loop}p2
     esp=${loop}p1
+    data=${loop}p3
     mkfs.fat -F 32 "$esp"
 }
 
@@ -49,6 +53,8 @@ printf 'ERASE %s\n' "$root" | xp --mode ext4
 mount -o ro "$root" "$scratch/mount"
 test -x "$scratch/mount/init"
 cmp "$source/etc/profile" "$scratch/mount/etc/profile"
+cmp "$here/bin/xp" "$scratch/mount/bin/xp"
+cmp "$here/libexec/xp-crypt-init" "$scratch/mount/lib/xp/libexec/xp-crypt-init"
 test ! -e "$scratch/mount/old-wnix"
 grep -q ' / ext4 defaults ' "$scratch/mount/etc/fstab"
 umount "$scratch/mount"
@@ -96,8 +102,17 @@ grep -qx 'title other' "$scratch/mount/loader/entries/other.conf"
 grep -q "xp.luks=$uuid root=/dev/mapper/ix-root " "$scratch/mount/EFI/ix/limine.conf"
 umount "$scratch/mount"
 
-# Keep both the existing encryption and an already-created empty filesystem.
+# Keep an empty encrypted root and a populated, already-open data filesystem.
 fresh_disk
+cryptsetup luksFormat -q --type luks2 --pbkdf pbkdf2 --iter-time 100 --key-file "$scratch/key" "$data"
+data_uuid=$(cryptsetup luksUUID "$data")
+cryptsetup open --key-file "$scratch/key" "$data" "xp-data-$$"
+data_mapper=xp-data-$$
+mkfs.btrfs -q "/dev/mapper/$data_mapper"
+mount "/dev/mapper/$data_mapper" "$scratch/data"
+echo retained > "$scratch/data/sentinel"
+mount -o remount,ro "$scratch/data"
+digest=$(sha256sum "$data")
 cryptsetup luksFormat -q --type luks2 --pbkdf pbkdf2 --iter-time 100 --key-file "$scratch/key" "$root"
 uuid=$(cryptsetup luksUUID "$root")
 cryptsetup open --key-file "$scratch/key" "$root" "xp-test-$$"
@@ -106,7 +121,10 @@ mkfs.ext4 -q "/dev/mapper/$mapper"
 fsuuid=$(blkid -p -s UUID -o value "/dev/mapper/$mapper")
 cryptsetup close "$mapper"
 mapper=
-printf '%s\n' "$root" | xp --mode luks-keep --password-fd 9 9<"$scratch/key"
+printf '%s\n' "$root" | xp --mode luks-keep --password-fd 9 9<"$scratch/key" \
+    --mount "$data" /home/jason/Desktop
+test "$digest" = "$(sha256sum "$data")"
+grep -qx retained "$scratch/data/sentinel"
 test "$(cryptsetup luksUUID "$root")" = "$uuid"
 cryptsetup open --key-file "$scratch/key" "$root" "xp-test-$$"
 mapper=xp-test-$$
@@ -114,5 +132,9 @@ test "$(blkid -p -s UUID -o value "/dev/mapper/$mapper")" = "$fsuuid"
 mount -o ro,noload "/dev/mapper/$mapper" "$scratch/mount"
 test -x "$scratch/mount/init"
 grep -qx "ix-root UUID=$uuid none luks" "$scratch/mount/etc/crypttab"
+grep -qx "ix-$data_uuid UUID=$data_uuid none luks" "$scratch/mount/etc/crypttab"
+grep -qx "/dev/mapper/ix-$data_uuid /home/jason/Desktop auto nodev,nosuid 0 0" "$scratch/mount/etc/fstab"
+test -d "$scratch/mount/home/jason/Desktop"
+test ! -e "$scratch/mount/home/jason/Desktop/sentinel"
 umount "$scratch/mount"
 echo 'xp storage tests passed'

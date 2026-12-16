@@ -1,5 +1,5 @@
 #!/bin/sh
-# PID 1 until the encrypted ix root is mounted.
+# PID 1 until the ix root and any encrypted data filesystems are mounted.
 export PATH=/bin LC_ALL=C DM_DISABLE_UDEV=1 OPENSSL_CONF=/dev/null
 
 mount -t devtmpfs devtmpfs /dev || exit 1
@@ -7,7 +7,7 @@ exec </dev/console >/dev/console 2>&1
 
 fail() {
     printf 'ix: %s\nPress Enter to reboot.\n' "$*" >&2
-    read -r answer
+    read -r answer </dev/console
     reboot -f
     while :; do sleep 60; done
 }
@@ -15,72 +15,117 @@ fail() {
 mount -t proc proc /proc || fail 'could not mount proc'
 mount -t sysfs sysfs /sys || fail 'could not mount sysfs'
 
-crypt() {
-    if [ -x /lib/loader ]; then
-        /lib/loader --library-path /lib /bin/cryptsetup "$@"
-    else
-        /bin/cryptsetup "$@"
-    fi
-}
-
-set -f
-for arg in $(cat /proc/cmdline); do
-    key=${arg%%=*}
-    value=${arg#*=}
-    [ "$key" != xp.luks ] || uuid=$value
-    [ "$key" != root ] || root=$value
-    [ "$key" != rootfstype ] || type=$value
-    [ "$key" != rootflags ] || flags=$value
-done
-printf '%s\n' "${uuid:-}" | grep -qE '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' ||
-    fail 'the boot entry needs an xp.luks UUID'
-[ "${root:-}" = /dev/mapper/ix-root ] || fail 'the boot entry needs root=/dev/mapper/ix-root'
-case ${type:-} in ext4|btrfs) ;; *) fail 'the boot entry needs an ext4 or Btrfs root' ;; esac
-set +f
-
-source=
-wait=30
-while [ -z "$source" ] && [ "$wait" -gt 0 ]; do
-    for device in /sys/class/block/*; do
-        node=/dev/${device##*/}
-        [ -b "$node" ] || continue
-        case $node in /dev/ram*|/dev/loop*|/dev/sr*) continue ;; esac
-        found=$(crypt luksUUID "$node" 2>/dev/null) || continue
-        [ "$found" = "$uuid" ] || continue
-        [ -z "$source" ] || fail "multiple LUKS devices share UUID $uuid"
-        source=$node
-    done
-    [ -n "$source" ] || sleep 1
-    wait=$((wait - 1))
-done
-[ -n "$source" ] || fail "could not find LUKS UUID $uuid"
-
 tty=/dev/console
 for console in $(cat /sys/class/tty/console/active); do tty=/dev/$console; done
 [ "$tty" != /dev/tty0 ] || tty=/dev/tty1
 [ -c "$tty" ] || tty=/dev/console
-printf 'ix: unlocking %s (LUKS UUID %s)\n' "$source" "$uuid"
-if [ -x /lib/loader ]; then
-    set -- /lib/loader --library-path /lib /bin/cryptsetup
-else
-    set -- /bin/cryptsetup
-fi
-setsid -cw "$@" open --type luks "$source" ix-root <"$tty" >"$tty" 2>&1 || fail 'could not unlock the ix root'
 
-# devtmpfs provides dm-N even when a distro's libdevmapper expects udev to
-# create the friendly name. Supply the alias directly when needed.
-if [ ! -b "$root" ]; then
+crypt() {
+    operation=$1
+    if [ -x /lib/loader ]; then
+        set -- /lib/loader --library-path /lib /bin/cryptsetup "$@"
+    else
+        set -- /bin/cryptsetup "$@"
+    fi
+    if [ "$operation" = open ]; then
+        setsid -cw "$@" <"$tty"
+    else
+        "$@"
+    fi
+}
+
+# No udev in ix. Match one GPT partition by its kernel PARTUUID or LUKS header.
+find_partition() {
+    printf '%s\n' "$2" | grep -qE '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' || return 1
+    source=
+    wait=30
+    while [ "$wait" -gt 0 ]; do
+        for device in /sys/class/block/*; do
+            [ -f "$device/partition" ] || continue
+            node=/dev/${device##*/}
+            [ -b "$node" ] || continue
+            if [ "$1" = PARTUUID ]; then
+                grep -qix "PARTUUID=$2" "$device/uevent" || continue
+            else
+                found=$(crypt luksUUID "$node" 2>/dev/null) || continue
+                [ "$found" = "$2" ] || continue
+            fi
+            if [ -n "$source" ]; then
+                echo "ix: multiple partitions share $1 $2" >&2
+                return 1
+            fi
+            source=$node
+        done
+        [ -z "$source" ] || return 0
+        sleep 1
+        wait=$((wait - 1))
+    done
+    echo "ix: could not find $1 $2" >&2
+    return 1
+}
+
+unlock() {
+    find_partition LUKS "$1" || return 1
+    printf 'ix: unlocking %s (LUKS UUID %s) for %s\n' "$source" "$1" "$3"
+    crypt open --type luks "$source" "$2" >"$tty" 2>&1 || return 1
+
+    # devtmpfs provides dm-N even if libdevmapper expects udev to create the alias.
+    [ ! -b "/dev/mapper/$2" ] || return 0
     for dm in /sys/class/block/dm-*/dm/name; do
-        [ -r "$dm" ] && [ "$(cat "$dm")" = ix-root ] || continue
+        [ -r "$dm" ] && [ "$(cat "$dm")" = "$2" ] || continue
         device=${dm%/dm/name}
         mkdir -p /dev/mapper
-        ln -s "/dev/${device##*/}" "$root" || fail 'could not create the mapper alias'
+        ln -s "/dev/${device##*/}" "/dev/mapper/$2" || return 1
         break
     done
-fi
-[ -b "$root" ] || fail 'the unlocked mapper is missing'
+    [ -b "/dev/mapper/$2" ]
+}
+
+set -f
+for arg in $(cat /proc/cmdline); do
+    case $arg in
+        xp.luks=*) uuid=${arg#*=} ;;
+        root=*) root=${arg#*=} ;;
+        rootfstype=*) type=${arg#*=} ;;
+        rootflags=*) flags=${arg#*=} ;;
+    esac
+done
+set +f
+case ${type:-} in ext4|btrfs) ;; *) fail 'the boot entry needs an ext4 or Btrfs root' ;; esac
+case ${root:-} in
+    /dev/mapper/ix-root) unlock "$uuid" ix-root / || fail 'could not unlock the ix root' ;;
+    PARTUUID=*) find_partition PARTUUID "${root#*=}" || fail 'could not find the ix root'
+                root=$source ;;
+    *) fail 'invalid ix root device' ;;
+esac
 mount -t "$type" -o "rw${flags:+,$flags}" "$root" /newroot || fail 'could not mount the ix root'
 [ -x /newroot/init ] || fail 'the installed root is missing /init'
+
+# The installed tables are the editable mount plan. Only handle ix data entries.
+mount_data() {
+    target=/newroot$point
+    [ -d "$target" ] && [ "$(realpath -e "$target")" = "$target" ] || return 1
+    name=${mapper##*/}
+    uuid=$(awk -v name="$name" '$1 == name && $2 ~ /^UUID=/ {print substr($2,6)}' /newroot/etc/crypttab)
+    [ "$name" = "ix-$uuid" ] || return 1
+    unlock "$uuid" "$name" "$point" || return 1
+    fs=$(blkid -s TYPE -o value "$mapper")
+    case $fs in
+        ext4|btrfs) mount -t "$fs" -o "$options" "$mapper" "$target" && return 0 ;;
+        *) echo "ix: expected ext4 or Btrfs inside $mapper" >&2 ;;
+    esac
+    crypt close "$name"
+    return 1
+}
+while read -r mapper path fs options rest; do
+    case $mapper in /dev/mapper/ix-root) continue ;; /dev/mapper/ix-*) ;; *) continue ;; esac
+    point=$(printf '%b' "$path")
+    if ! mount_data; then
+        printf 'ix: %s is NOT mounted. Type skip to continue without it or press Enter to reboot.\n' "$point"
+        read -r answer <"$tty"
+        [ "$answer" = skip ] || fail "could not mount $point"
+    fi
+done </newroot/etc/fstab
 
 # Box moves devtmpfs to the new root. The installed init mounts proc and sysfs.
 umount /proc || fail 'could not release proc'

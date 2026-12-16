@@ -22,3 +22,16 @@ Use `libexec/xp-boot` from both installers and `xp boot ESP_MOUNT` for
 repair. Publish the systemd-boot entry on the same ESP as Limine. Reuse a
 matching firmware option or append ix after the existing boot order. Only
 populate the firmware fallback directory on an initially empty ESP.
+
+The guided GUI and TUI accept repeated existing LUKS data mounts. Read only
+the backing headers while installing, including for volumes active on the
+host. Validate paths with `libexec/xp_mounts.py`. Derive each mapper name
+from its LUKS UUID and let the initramfs read the installed crypttab and
+fstab before /init. Include the staged ix shell for plain or encrypted roots
+with encrypted data. Keep the installed ESP mount at /boot.
+
+Identify the default boot manager by the first active BootOrder option and
+its GPT partition UUID. On the shared ESP, add a GRUB chainloader only via
+a verified custom.cfg hook. Leave unknown menus and generated grub.cfg
+alone. Test both `tests/uefi.py` and `tests/uefi.py --grub` after changing
+boot or storage behavior. `make clean` keeps the ix checkout and its stage.
